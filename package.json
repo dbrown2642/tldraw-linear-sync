@@ -1,0 +1,14 @@
+{
+  "name": "tldraw-linear-sync",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.1"
+  },
+  "dependencies": {
+    "ws": "^8.23.0"
+  }
+}
