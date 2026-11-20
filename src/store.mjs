@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite'
  * @typedef {{ thread_id: string, board_id: string, issue_id: string, root_linear_id: string, origin: 'board' | 'linear',
  *   created_at: number }} ThreadRow
  * @typedef {{ tldraw_id: string, linear_id: string, thread_id: string, board_id: string,
- *   direction: 'to_linear' | 'to_board', status: 'pending' | 'done' | 'skipped', payload: string, attempts: number,
+ *   direction: 'to_linear' | 'to_board', status: 'pending' | 'done' | 'skipped' | 'failed', payload: string, attempts: number,
  *   next_try_at: number, error: string | null, created_at: number, queued_at: number, done_at: number | null }} CommentRow
  * @typedef {{ device_id: string, person_id: string, name: string | null, bound_at: number, conflict: number }} DeviceRow
  * @typedef {{ board_id: string, source: string, issue_id: string, issue_key: string, issue_title: string,
@@ -58,6 +58,9 @@ const MIGRATIONS = [
 				issue_url TEXT, first_seen TEXT NOT NULL, PRIMARY KEY (board_id, source)
 			);`)
 	},
+	// 3: migration 2 replaced the pasted-link table without rescanning, which would have left boards
+	// linked by a pasted link unlinked. Forget the scan position so every link is found again.
+	`DELETE FROM settings WHERE key = 'links_cursor';`,
 ]
 
 function addColumn(db, table, column) {
@@ -86,14 +89,17 @@ function migrate(db) {
 export function openStore(path) {
 	const dir = dirname(path)
 	mkdirSync(dir, { recursive: true })
-	// The database (and its -wal/-shm files) holds the Linear key: keep the whole folder private.
-	try {
-		chmodSync(dir, 0o700)
-	} catch {}
+	// The database and its -wal/-shm files hold the Linear key. main.mjs sets umask 077 so they're
+	// created private; tighten them too in case they already existed.
 	const db = new DatabaseSync(path)
 	db.exec('PRAGMA journal_mode = WAL')
 	db.exec('PRAGMA busy_timeout = 5000')
 	migrate(db)
+	for (const f of [path, `${path}-wal`, `${path}-shm`]) {
+		try {
+			chmodSync(f, 0o600)
+		} catch {} // -wal/-shm may not exist yet; umask covers them when they're created
+	}
 	const q = (sql) => db.prepare(sql)
 	/** Rows come back untyped from node:sqlite; the typedefs above describe them. */
 	const any = (v) => /** @type {any} */ (v)
@@ -169,6 +175,13 @@ export function openStore(path) {
 		markDone: (tldrawId) => q(`UPDATE comments SET status = 'done', error = NULL, done_at = ? WHERE tldraw_id = ?`).run(Date.now(), tldrawId),
 		/** Deliberately not sent (e.g. deleted before it could be). Kept so it's never picked up again. */
 		markSkipped: (tldrawId, reason) => q(`UPDATE comments SET status = 'skipped', error = ?, done_at = ? WHERE tldraw_id = ?`).run(reason, Date.now(), tldrawId),
+		/**
+		 * Give up on a comment that has failed for a day: it stops counting against health (so the
+		 * alert means something again) and waits on the settings page for a person to retry it.
+		 */
+		markFailed: (tldrawId, error) => q(`UPDATE comments SET status = 'failed', error = ?, done_at = ? WHERE tldraw_id = ?`).run(error, Date.now(), tldrawId),
+		failed: (limit = 20) => /** @type {CommentRow[]} */ (any(q(`SELECT * FROM comments WHERE status = 'failed' ORDER BY done_at DESC LIMIT ?`).all(limit))),
+		retryFailed: () => q(`UPDATE comments SET status = 'pending', attempts = 0, next_try_at = 0, queued_at = ? WHERE status = 'failed'`).run(Date.now()),
 		markRetry: (tldrawId, error, attempts) => {
 			// 5s, 10s, 20s ... capped at 10 minutes. Never gives up: "no lost comments".
 			const delay = Math.min(5000 * 2 ** attempts, 10 * 60 * 1000)

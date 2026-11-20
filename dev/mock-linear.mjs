@@ -30,16 +30,12 @@ const handlers = {
 			pageInfo: { hasNextPage: false, endCursor: null },
 		},
 	}),
-	LinkAttachments: ({ prefix, since }) => ({
+	BoardLinks: ({ prefix, since }) => ({
 		attachments: {
 			nodes: attachments.filter((a) => a.url.startsWith(prefix) && a.createdAt > since).map((a) => ({ ...a, issue: issueOf(a.issueId) })),
 			pageInfo: { hasNextPage: false },
 		},
-	}),
-	LinkDescriptions: ({ prefix, since }) => ({
 		issues: { nodes: issues.filter((i) => i.description?.includes(prefix) && i.updatedAt > since), pageInfo: { hasNextPage: false } },
-	}),
-	LinkComments: ({ prefix, since }) => ({
 		comments: {
 			nodes: comments.filter((c) => c.body.includes(prefix) && c.createdAt > since).map((c) => ({ ...c, issue: issueOf(c.issue.id) })),
 			pageInfo: { hasNextPage: false },

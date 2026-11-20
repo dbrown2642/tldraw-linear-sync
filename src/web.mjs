@@ -68,6 +68,8 @@ export function startWeb({ bridge, port, secret }) {
 					return back('Disconnected. Nothing syncs until someone connects again.')
 				}
 				if (url.pathname === '/linear/retry') {
+					if (!mayChange) return back(notAllowed)
+					bridge.store.retryFailed()
 					bridge.store.retryNow()
 					bridge.kick()
 					return back('Retrying now.')
@@ -107,6 +109,9 @@ function page(st, person, notice, error) {
 	const keys = (a?.teams ?? []).map((t) => t.key)
 	const example = `${keys[0] ?? 'ENG'}-123`
 	const mayChange = canChange(person, a)
+	// Board names, comment previews and the activity log can reveal invite-only boards, so only the
+	// people who manage the connection see them. Everyone sees health and how to link a board.
+	const manager = mayChange && Boolean(a)
 	const pending = st.counts.filter((c) => c.status === 'pending').reduce((n, c) => n + c.n, 0)
 	const synced = st.counts.filter((c) => c.status === 'done').reduce((n, c) => n + c.n, 0)
 	const h = st.health
@@ -172,7 +177,7 @@ function page(st, person, notice, error) {
 				<p class="muted">Paste the link into a different ticket later and new threads go there instead; threads already synced stay where they are. Boards that aren’t linked don’t sync. Shortcut: a ticket ID in the board’s name (like <code>${esc(example)} Ingestion flow</code>) also links it, and wins over pasted links.</p>
 			</section>
 
-			<section class="card">
+			${manager ? `<section class="card">
 				<h2>Linked boards</h2>
 				${
 					linked.length
@@ -188,10 +193,19 @@ function page(st, person, notice, error) {
 						: `<p class="muted">No boards are linked yet. Paste a board’s link into a Linear ticket to link it.</p>`
 				}
 				${broken.length ? `<h3>Couldn’t link</h3><ul>${broken.map((b) => `<li><a href="${esc(st.origin)}/f/${esc(b.board_id)}">${esc(b.name)}</a>: ${esc(b.link_error)}</li>`).join('')}</ul>` : ''}
-			</section>
+			</section>` : `<section class="card"><p class="muted">Board details, waiting comments and activity are visible to ${a?.connectedBy?.name ? esc(a.connectedBy.name) : 'whoever set this up'}${person.adminsExist ? ' and server admins' : ''}.</p></section>`}
 
 			${
-				st.waiting.length
+				manager && st.failed.length
+					? `<section class="card problem">
+						<div class="split"><h2>Couldn’t sync</h2><form method="post" action="/linear/retry"><button>Retry these</button></form></div>
+						<p class="muted">The bridge tried for a day and stopped. Fix the cause (see the error), then retry.</p>
+						<ul>${st.failed.map((r) => `<li>${r.direction === 'to_linear' ? 'Board → Linear' : 'Linear → board'}: “${esc(r.preview)}” <span class="muted">· ${esc(r.error)}</span></li>`).join('')}</ul>
+					</section>`
+					: ''
+			}
+			${
+				manager && st.waiting.length
 					? `<section class="card ${st.waiting.some((r) => Date.now() - r.queued_at > 120_000) ? 'problem' : ''}">
 						<div class="split"><h2>Waiting to sync</h2><form method="post" action="/linear/retry"><button>Retry now</button></form></div>
 						<p class="muted">These keep retrying on their own. Nothing is dropped.</p>
@@ -200,10 +214,10 @@ function page(st, person, notice, error) {
 					: ''
 			}
 
-			<section class="card">
+			${manager ? `<section class="card">
 				<h2>Recent activity</h2>
 				${st.events.length ? `<ul class="log">${st.events.map((e) => `<li class="${esc(e.level)}"><span class="muted">${ago(e.at)}</span> ${esc(e.message)}</li>`).join('')}</ul>` : '<p class="muted">Nothing yet.</p>'}
-			</section>`
+			</section>` : ''}`
 
 	return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">

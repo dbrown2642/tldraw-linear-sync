@@ -9,6 +9,8 @@ if (!env.BRIDGE_SECRET) {
 	console.error('BRIDGE_SECRET is not set. It must match the one tldraw office’s sign-in module uses.')
 	process.exit(1)
 }
+process.umask(0o077) // files the bridge creates (its database holds the Linear key) are private
+
 // Anything unexpected: record it and exit. The supervisor (systemd in production, dev/up.sh
 // locally) restarts the bridge, and the outbox means it picks up exactly where it left off.
 let store
@@ -41,6 +43,14 @@ for (let wait = 1000; ; wait = Math.min(wait * 2, 30_000)) {
 	}
 }
 console.log(`[bridge] running. Settings page: ${bridge.origin}/linear`)
+
+// Watchdog: a job that's been running for 5 minutes is stuck somewhere nothing else caught.
+// Restarting clears it, and the outbox means nothing is lost.
+setInterval(() => {
+	for (const [name, job] of Object.entries(bridge.jobs)) {
+		if (job.busySince && Date.now() - job.busySince > 5 * 60_000) die(`watchdog`)(new Error(`the "${name}" job has been stuck for 5 minutes`))
+	}
+}, 30_000).unref()
 const shutdown = () => {
 	bridge.stop()
 	process.exit(0)

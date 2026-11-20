@@ -20,7 +20,13 @@ async function until(fn, ms = 20_000) {
 	}
 }
 
+if (!process.env.LINEAR_API_URL && !(await fetch('http://127.0.0.1:3399/_mock/comments').then(() => true, () => false))) {
+	console.error('The fake Linear isn’t running. Start the test setup with `npm run start:mock` (it uses separate data).')
+	process.exit(1)
+}
 const b = await launch()
+// Everyone in the test has signed in to tldraw once, as a real teammate would have.
+for (const who of ['bob@example.test', 'carol@example.test']) await (await signedIn(b, who)).ctx.close()
 const { page: alice } = await signedIn(b, 'alice@example.test')
 // Start clean: remove boards earlier runs left behind (as the bridge, which may delete any board).
 {

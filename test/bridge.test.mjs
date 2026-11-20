@@ -42,6 +42,7 @@ class FakeLinear {
 	}
 	async createComment(c) {
 		if (this.failCreates-- > 0) throw new Error('Linear is down')
+		if (c.parentId && !this.comments.some((x) => x.id === c.parentId)) throw new Error('parent not found')
 		if (this.comments.some((x) => x.id === c.id)) throw new Error('id taken') // duplicate guard, like Linear
 		this.comments.push(c)
 		if (this.loseAnswers-- > 0) throw new Error('socket hang up') // it worked, but we never heard back
@@ -76,18 +77,21 @@ function setup({ records = [], boardName = 'ENG-1 Board', everyone = 'editor', a
 		board: async () => ({ schema: { serialized: {} } }),
 		access: async () => ({ access, everyone }),
 		directory: async () => ({ people: [{ id: 'dev:alice@x.test', name: 'Alice' }], users }),
-		connections: async () => [],
+		connections: async () => t.connections,
 	}
+	const t = { connections: [] }
 	const linear = new FakeLinear()
 	const client = new FakeClient([{ id: 'page:page', typeName: 'page', index: 'a1' }, ...records])
 	let now = Date.now()
 	const bridge = new Bridge({ store, office, makeLinear: () => linear, makeClient: () => client, now: () => now })
+	bridge.lastPostAt = -Infinity
+	Object.defineProperty(bridge, 'lastPostAt', { get: () => -Infinity, set: () => {} }) // no pacing in tests
 	bridge.linear = linear
 	bridge.origin = ORIGIN
 	bridge.self = { id: 'dev:bridge', name: 'Linear' }
 	bridge.kick = () => {} // tests decide when sending happens
 	const drain = () => bridge.guard('drain', () => bridge.drain())
-	return { store, office, linear, client, bridge, drain, tick: (ms) => (now += ms) }
+	return Object.assign(t, { store, office, linear, client, bridge, drain, tick: (ms) => (now += ms) })
 }
 
 const thread = (id, extra = {}) => ({ id, typeName: 'comment-thread', pageId: 'page:page', anchor: { type: 'point', x: 0, y: 0 }, createdBy: 'dev:alice@x.test', createdAt: 1, resolved: null, isDeleted: false, meta: {}, ...extra })
@@ -164,6 +168,92 @@ describe('board -> Linear', () => {
 		await new Promise((r) => setTimeout(r, 10))
 		await t.drain()
 		assert.ok(!t.linear.comments[0].body.includes('[click](https://evil.test)'))
+	})
+})
+
+describe('more failure cases', () => {
+	const linked = async (records) => {
+		const t = setup({ records })
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		return t
+	}
+
+	it('skips comments for a board that was deleted, instead of waiting forever', async () => {
+		const t = await linked([thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1)])
+		t.bridge.existingBoards = new Set()
+		await t.drain()
+		assert.equal(t.store.comment('comment:a').status, 'skipped')
+		assert.equal(t.linear.comments.length, 0)
+	})
+
+	it('skips a board reply whose thread was deleted in Linear', async () => {
+		const t = await linked([thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1)])
+		await t.drain()
+		t.linear.comments = [] // deleted in Linear
+		t.client.records.set('comment:b', comment('comment:b', 'comment-thread:a', 2))
+		t.bridge.rescan(BOARD)
+		await t.drain()
+		assert.equal(t.store.comment('comment:b').status, 'skipped')
+	})
+
+	it('gives up after a day of failures, so health can go green again', async () => {
+		const t = await linked([thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1)])
+		t.linear.failCreates = 1000
+		t.linear.commentExists = async () => false
+		await t.drain()
+		t.tick(25 * 3600_000)
+		t.store.retryNow()
+		await t.drain()
+		assert.equal(t.store.comment('comment:a').status, 'failed')
+		assert.equal(t.store.oldestWaitingSince(), null)
+	})
+
+	it('posts history (comments from before the link) without re-notifying anyone', async () => {
+		const old = comment('comment:a', 'comment-thread:a', 1, {
+			body: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'ping ' }, { type: 'mention', attrs: { id: 'dev:alice@x.test', label: 'Alice' } }] }] },
+		})
+		const t = setup({ records: [thread('comment-thread:a'), old], access: [{ userId: 'dev:alice@x.test', role: 'owner' }] })
+		t.store.upsertBoard({ board_id: BOARD, name: 'ENG-1 Board' })
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await t.drain()
+		const posted = t.linear.comments[0].body
+		assert.ok(posted.includes('@Alice'), posted)
+		assert.ok(!posted.includes('profiles/alice'), 'no Linear mention, so no notification')
+		assert.ok(!posted.includes('cc '), 'no cc for history')
+	})
+
+	it('won’t match a device when someone without a sign-in joined at the same moment', async () => {
+		const t = await linked([])
+		t.connections = [{ boardId: BOARD, person: { id: 'dev:alice@x.test', name: 'Alice' }, at: Date.now() }, { boardId: BOARD, person: null, at: Date.now() }]
+		t.bridge.noticePresence(BOARD, t.client, { id: 'instance_presence:p1', typeName: 'instance_presence', userId: 'user:dev1' }, 'remote')
+		await new Promise((r) => setTimeout(r, 1700))
+		assert.equal(t.store.device('dev1'), null)
+	})
+
+	it('after losing its records, still syncs board replies in a thread that started in Linear', async () => {
+		const t = await linked([])
+		t.bridge.takeLinearComment({ id: 'L-root', body: 'started in Linear', createdAt: new Date().toISOString(), parent: null, issue: { id: ISSUE.id }, user: { name: 'Alice', email: 'alice@x.test' } })
+		await t.drain()
+		const boardThread = t.client.byType('comment-thread')[0]
+		t.linear.comments.push({ id: 'L-root' })
+		// The bridge forgets everything; meanwhile someone replied on the board.
+		const store2 = openStore(join(mkdtempSync(join(tmpdir(), 'bridge-test-')), 'b.sqlite'))
+		store2.setJson('linear_account', t.store.getJson('linear_account'))
+		t.client.records.set('comment:reply', comment('comment:reply', boardThread.id, Date.now()))
+		const b2 = new Bridge({ store: store2, office: t.bridge.office, makeLinear: () => t.linear, makeClient: () => t.client })
+		Object.assign(b2, { linear: t.linear, origin: ORIGIN, self: t.bridge.self, kick: () => {} })
+		Object.defineProperty(b2, 'lastPostAt', { get: () => -Infinity, set: () => {} })
+		t.linear.commentsSince = async () => [{ id: 'L-root', body: 'started in Linear', createdAt: new Date(Date.now() + 1000).toISOString(), parent: null, issue: { id: ISSUE.id }, user: { name: 'Alice', email: 'alice@x.test' } }]
+		await b2.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await b2.syncBoards()
+		store2.upsertBoard({ ...store2.board(BOARD), linked_at: 0 })
+		await b2.guard('linear', () => b2.pollLinear())
+		for (let i = 0; i < 3; i++) await b2.guard('drain', () => b2.drain())
+		assert.ok(t.linear.comments.some((c) => c.parentId === 'L-root'), 'the board reply reached Linear')
+		assert.equal(t.client.byType('comment-thread').length, 1, 'no duplicate thread on the board')
 	})
 })
 

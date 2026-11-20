@@ -10,7 +10,12 @@ import { emailOf, isSignInId } from './office.mjs'
 import { fromMarkdown, toMarkdown, toPlainText } from './richtext.mjs'
 import { SyncClient } from './sync-client.mjs'
 
-const EVERY = { boards: 5_000, linear: 10_000, links: 10_000, drain: 2_000, users: 10 * 60_000 }
+// Linear allows 2,500 requests an hour per person, shared with everything else using their account.
+// Polling here costs ~180 (comments, every 20 s) + ~60 (links, every minute) + ~6 (people) an hour,
+// about 10% of that. Sends are paced too. In production a webhook replaces most of the polling.
+const EVERY = { boards: 5_000, linear: 20_000, links: 60_000, drain: 2_000, users: 10 * 60_000 }
+const MIN_MS_BETWEEN_POSTS = 1_000
+const GIVE_UP_AFTER_MS = 24 * 3600_000 // then a person decides (settings page → Retry)
 const LINKS_LOOKBACK_MS = 90 * 24 * 3600_000 // on first connect, pick up board links pasted in the last 90 days
 const LINEAR_OVERLAP_MS = 2 * 60_000 // re-read a little history each poll; ids dedupe it
 const DEVICE_WINDOW_MS = 1_500 // a new device appears ~0.1-0.5 s after its sign-in connects
@@ -67,6 +72,9 @@ export class Bridge {
 		/** presence record ids already seen, per board */
 		this.seenPresence = new Map()
 		this.refusedLinks = new Set()
+		/** @type {Set<string> | null} board ids tldraw office has, as of the last check */
+		this.existingBoards = null
+		this.lastPostAt = 0
 		this.startedAt = now()
 		/** @type {number | null} when every board the bridge wants had loaded once */
 		this.boardsReadyAt = null
@@ -104,6 +112,8 @@ export class Bridge {
 	async guard(name, fn) {
 		const job = (this.jobs[name] ??= {})
 		if (job.busySince || (!this.linear && name !== 'boards')) return
+		// When Linear's quota runs low, skip the optional work and keep only sending.
+		if (['links', 'users'].includes(name) && this.linear?.quotaLow) return
 		job.busySince = this.now()
 		try {
 			await fn()
@@ -174,6 +184,7 @@ export class Bridge {
 
 		// Hold a live connection to every linked board, and to boards with synced threads.
 		const exists = new Set(boards.map((b) => b.boardId))
+		this.existingBoards = exists
 		const wanted = new Set([
 			...this.store.boards().filter((b) => b.issue_id && exists.has(b.board_id)).map((b) => b.board_id),
 			...this.store.boardsWithThreads().filter((id) => exists.has(id)),
@@ -226,8 +237,7 @@ export class Bridge {
 				const how = nameKey ? 'its name has the ticket ID' : 'its link was pasted into the ticket'
 				this.store.log('info', `"${b.name}" is now linked to ${issue.identifier} (${how}). Its open threads and new ones go to that ticket.`)
 				// Already-open board: bring its existing threads over now.
-				const client = this.clients.get(b.boardId)
-				if (client) setImmediate(() => this.onBoardRecords(b.boardId, client, { put: [...client.records.values()] }, 'connect'))
+				setImmediate(() => this.rescan(b.boardId))
 			}
 		}
 		this.store.upsertBoard(row)
@@ -273,6 +283,12 @@ export class Bridge {
 	}
 
 	boardName = (id) => `"${this.store.board(id)?.name ?? id}"`
+
+	/** Look at everything on an open board again (after its link or the bridge's records changed). */
+	rescan(boardId) {
+		const client = this.clients.get(boardId)
+		if (client) this.safely(() => this.onBoardRecords(boardId, client, { put: [...client.records.values()] }, 'connect'))
+	}
 
 	/** Run an event handler; a bug in it is logged, never thrown into the socket's event loop. */
 	safely(fn) {
@@ -338,7 +354,10 @@ export class Bridge {
 			try {
 				const since = seenAt - (source === 'connect' ? 10 * 60_000 : DEVICE_WINDOW_MS)
 				const conns = await this.office.connections(boardId, since)
-				const people = new Map(conns.filter((c) => c.at <= seenAt).map((c) => [c.person.id, c.person]))
+				const recent = conns.filter((c) => c.at <= seenAt)
+				// Someone who isn't signed in (e.g. a share link) could be the new device: can't tell.
+				if (recent.some((c) => !c.person)) return
+				const people = new Map(recent.map((c) => [c.person.id, c.person]))
 				const devicesHere = new Set(client.byType('instance_presence').map((r) => r.userId))
 				if (people.size !== 1 || (source === 'connect' && devicesHere.size !== 1)) return
 				const [person] = people.values()
@@ -385,12 +404,20 @@ export class Bridge {
 			await fn()
 		} catch (e) {
 			const where = row.direction === 'to_linear' ? 'Linear' : 'the board'
+			if (this.now() - row.queued_at > GIVE_UP_AFTER_MS) {
+				this.store.log('error', `A comment couldn't reach ${where} for a day, so the bridge stopped trying. It's listed on the settings page with a Retry button. Last error: ${e.message}`)
+				return this.store.markFailed(row.tldraw_id, e.message)
+			}
 			if (row.attempts === 0) this.store.log('warn', `A comment didn't reach ${where} yet (will keep retrying): ${e.message}`)
 			this.store.markRetry(row.tldraw_id, e.message, row.attempts)
 		}
 	}
 
+	/** True if tldraw office says the board is gone (not just: the bridge isn't connected to it). */
+	boardGone = (boardId) => Boolean(this.existingBoards && !this.existingBoards.has(boardId))
+
 	async sendToLinear(row) {
+		if (this.boardGone(row.board_id)) return this.store.markSkipped(row.tldraw_id, 'the board was deleted')
 		const client = this.clients.get(row.board_id)
 		if (!client?.isOpen) return this.store.noteWaiting(row.tldraw_id, 'waiting for the board connection')
 		const thread = this.store.thread(row.thread_id)
@@ -408,11 +435,17 @@ export class Bridge {
 			parentId = thread.root_linear_id
 		}
 		const body = await this.linearBody(comment, client.records.get(row.thread_id), row.board_id, payload.root)
+		const wait = this.lastPostAt + MIN_MS_BETWEEN_POSTS - this.now()
+		if (wait > 0) await new Promise((r) => setTimeout(r, wait))
+		this.lastPostAt = this.now()
 		try {
 			await this.linear.createComment({ id: row.linear_id, issueId: thread.issue_id, body, parentId })
 		} catch (e) {
 			// Maybe an earlier attempt worked and only the answer was lost. Ask, don't guess.
-			if (!(await this.linear.commentExists(row.linear_id).catch(() => false))) throw e
+			if (await this.linear.commentExists(row.linear_id)) return this.store.markDone(row.tldraw_id)
+			// A reply to a thread someone deleted in Linear can never be posted.
+			if (parentId && !(await this.linear.commentExists(parentId))) return this.store.markSkipped(row.tldraw_id, 'its thread was deleted in Linear')
+			throw e
 		}
 		this.store.markDone(row.tldraw_id)
 	}
@@ -420,6 +453,9 @@ export class Bridge {
 	async linearBody(comment, thread, boardId, root) {
 		const author = await this.authorOf(comment.authorId)
 		const { people } = await this.office.directory()
+		// Comments made before the board was linked are history: their @mentions become plain names
+		// (no new notifications for things people already saw), and the board owner isn't cc'd.
+		const backfill = comment.createdAt < (this.store.board(boardId)?.linked_at ?? 0)
 		const mention = (attrs) => {
 			// Mentions usually carry a sign-in id; a device id if the device has a name. The label is
 			// what the writer picked from the list, so a unique name match is safe as a last resort.
@@ -427,7 +463,7 @@ export class Bridge {
 			const signIn = isSignInId(attrs.id)
 				? attrs.id
 				: this.store.device(attrs.id)?.person_id ?? (byName.length === 1 ? byName[0].id : null)
-			const user = this.linearUserByEmail(signIn ? emailOf(signIn) : null)
+			const user = backfill ? null : this.linearUserByEmail(signIn ? emailOf(signIn) : null)
 			return user ? user.url : `@${mdText(attrs.label ?? 'someone')}`
 		}
 		const text = toMarkdown(comment.body, { mention }) || '_(empty comment)_'
@@ -446,7 +482,7 @@ export class Bridge {
 		const owner = (await this.office.access(boardId)).access.find((a) => a.role === 'owner')
 		const ownerEmail = owner && isSignInId(owner.userId) ? emailOf(owner.userId) : null
 		const ownerUser = ownerEmail && ownerEmail !== author.email ? this.linearUserByEmail(ownerEmail) : null
-		if (ownerUser && !text.includes(ownerUser.url)) body += `\n\ncc ${ownerUser.url}`
+		if (ownerUser && !backfill && !text.includes(ownerUser.url)) body += `\n\ncc ${ownerUser.url}`
 		return body
 	}
 
@@ -531,20 +567,32 @@ export class Bridge {
 				this.store.addThread({ thread_id: threadId, board_id: board.board_id, issue_id: c.issue.id, root_linear_id: c.id, origin: 'linear' })
 				this.store.addComment({ tldraw_id: boardCommentIdFor(c.id), linear_id: c.id, thread_id: threadId, board_id: board.board_id, direction: 'to_board', payload: { linear: c, newThread: true }, created_at: created })
 			})
+			// If the thread is already on the board (the bridge lost its records and is catching up),
+			// replies made on the board since then can sync now that the thread is known again.
+			this.rescan(board.board_id)
 		}
 		this.kick()
 	}
 
 	async sendToBoard(row) {
+		if (this.boardGone(row.board_id)) return this.store.markSkipped(row.tldraw_id, 'the board was deleted')
 		const client = this.clients.get(row.board_id)
 		if (!client?.isOpen) return this.store.noteWaiting(row.tldraw_id, 'waiting for the board connection')
+		// Already on the board (sent before the bridge lost its records), possibly deleted there since:
+		// leave it as it is.
+		if (client.records.has(row.tldraw_id)) return this.store.markDone(row.tldraw_id)
 		const { linear: c, newThread } = JSON.parse(row.payload)
 		// A Linear comment the bridge itself posted from this board (e.g. its records were restored
 		// from an old backup and it didn't remember). Bringing it back would duplicate it.
 		if (client.byType('comment').some((b) => linearIdFor(b.id) === c.id)) return this.store.markSkipped(row.tldraw_id, 'it came from this board')
-		const { people, users } = await this.office.directory()
+		let { people, users } = await this.office.directory()
 		const personFor = (email) => (email ? people.find((p) => emailOf(p.id) === email.toLowerCase()) : null)
-		const author = personFor(c.user?.email)
+		let author = personFor(c.user?.email)
+		if (!author && c.user?.email) {
+			// They may have signed in to tldraw since the cached list was fetched.
+			;({ people, users } = await this.office.directory({ maxAgeMs: 0 }))
+			author = personFor(c.user.email)
+		}
 		const resolveMention = (token) => {
 			const u = token.startsWith('@')
 				? this.linearUsers.find((x) => x.displayName === token.slice(1))
@@ -638,6 +686,8 @@ export class Bridge {
 			if (down.length) {
 				add(`Can’t connect to ${down.length === 1 ? `board ${this.boardName(down[0][0])}` : `${down.length} linked boards`} since ${ago(Math.min(...down.map(([, s]) => s)), now)}.`, `Can't connect to ${down.length} board(s).`)
 			}
+			const failedToday = this.store.failed().filter((r) => now - (r.done_at ?? 0) < 24 * 3600_000).length
+			if (failedToday) add(`${failedToday} comment(s) couldn’t sync after a day of retrying. See “Couldn’t sync” below.`, 'Some comments could not be synced.')
 			const oldest = this.store.oldestWaitingSince()
 			if (oldest && now - oldest > WAITING_TOO_LONG_MS) add(`A comment has been waiting to sync for ${ago(oldest, now)}. See “Waiting” below.`, 'Comments are waiting too long to sync.')
 		}
@@ -663,6 +713,7 @@ export class Bridge {
 			boards,
 			counts: this.store.counts(),
 			waiting: this.store.waiting().map((r) => ({ ...r, preview: this.preview(r) })),
+			failed: this.store.failed().map((r) => ({ ...r, preview: this.preview(r) })),
 			events: this.store.events(),
 			health: this.health(),
 		}

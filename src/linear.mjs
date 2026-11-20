@@ -25,10 +25,22 @@ export class Linear {
 	constructor(apiKey, { url = process.env.LINEAR_API_URL ?? DEFAULT_URL } = {}) {
 		this.apiKey = apiKey
 		this.url = url
+		/** Linear's quota as of the last answer: { limit, remaining, reset (epoch ms) } */
+		this.rate = { limit: 0, remaining: 0, reset: 0 }
+		/** After Linear says "too many requests", don't call it again until this time. */
+		this.pausedUntil = 0
+	}
+
+	/** Under a quarter of the hourly quota left: do only what's needed. */
+	get quotaLow() {
+		return this.rate.limit > 0 && this.rate.remaining < this.rate.limit / 4 && Date.now() < this.rate.reset
 	}
 
 	/** @returns {Promise<any>} */
 	async gql(operationName, query, variables = {}) {
+		if (Date.now() < this.pausedUntil) {
+			throw new LinearError(`Linear asked the bridge to slow down; resuming at ${new Date(this.pausedUntil).toISOString()}`, { code: 'RATELIMITED' })
+		}
 		let res
 		try {
 			res = await fetch(this.url, {
@@ -40,21 +52,31 @@ export class Linear {
 		} catch (e) {
 			throw new LinearError(`Can't reach Linear (${e.message})`, { code: 'network' })
 		}
+		const header = (name) => Number(res.headers.get(name) ?? NaN)
+		if (Number.isFinite(header('x-ratelimit-requests-limit'))) {
+			this.rate = { limit: header('x-ratelimit-requests-limit'), remaining: header('x-ratelimit-requests-remaining'), reset: header('x-ratelimit-requests-reset') }
+		}
 		const json = await res.json().catch(() => ({}))
+		const code = json.errors?.[0]?.extensions?.code ?? json.errors?.[0]?.extensions?.type
+		if (res.status === 429 || code === 'RATELIMITED') {
+			const reset = header('x-ratelimit-endpoint-requests-reset') || header('x-ratelimit-requests-reset')
+			this.pausedUntil = Number.isFinite(reset) && reset > Date.now() ? reset : Date.now() + 5 * 60_000
+			throw new LinearError(`Linear says too many requests; pausing until ${new Date(this.pausedUntil).toISOString()}`, { status: res.status, code: 'RATELIMITED' })
+		}
 		if (json.errors?.length) {
 			const e = json.errors[0]
-			throw new LinearError(e.message, { status: res.status, code: e.extensions?.code ?? e.extensions?.type })
+			throw new LinearError(e.message, { status: res.status, code })
 		}
 		if (!res.ok) throw new LinearError(`Linear answered ${res.status}`, { status: res.status })
 		return json.data
 	}
 
 	/** Fetch every page of a connection. `pick(data)` returns the connection object. */
-	async all(operationName, query, variables, pick) {
+	async all(operationName, query, variables, pick, cursorName = 'after') {
 		const out = []
-		let after = null
+		let after = variables[cursorName] ?? null
 		for (let page = 0; page < 50; page++) {
-			const conn = pick(await this.gql(operationName, query, { ...variables, after }))
+			const conn = pick(await this.gql(operationName, query, { ...variables, [cursorName]: after }))
 			out.push(...conn.nodes)
 			if (!conn.pageInfo?.hasNextPage) return out
 			after = conn.pageInfo.endCursor
@@ -147,41 +169,37 @@ export class Linear {
 	async linksTo(prefix, since) {
 		const issueFields = 'id identifier title url'
 		const vars = { prefix, since }
-		const [attachments, issues, comments] = await Promise.all([
-			this.all(
-				'LinkAttachments',
-				`query LinkAttachments($prefix: String!, $since: DateTimeOrDuration!, $after: String) {
-					attachments(first: 100, after: $after, filter: { url: { startsWith: $prefix }, createdAt: { gt: $since } }) {
-						nodes { id url subtitle createdAt creator { email } issue { ${issueFields} } }
-						pageInfo { hasNextPage endCursor }
-					}
-				}`,
-				vars,
-				(d) => d.attachments
-			),
-			this.all(
-				'LinkDescriptions',
-				`query LinkDescriptions($prefix: String!, $since: DateTimeOrDuration!, $after: String) {
-					issues(first: 100, after: $after, filter: { description: { contains: $prefix }, updatedAt: { gt: $since } }) {
-						nodes { ${issueFields} description }
-						pageInfo { hasNextPage endCursor }
-					}
-				}`,
-				vars,
-				(d) => d.issues
-			),
-			this.all(
-				'LinkComments',
-				`query LinkComments($prefix: String!, $since: DateTimeOrDuration!, $after: String) {
-					comments(first: 100, after: $after, filter: { body: { contains: $prefix }, createdAt: { gt: $since } }) {
-						nodes { id body createdAt user { email } issue { ${issueFields} } }
-						pageInfo { hasNextPage endCursor }
-					}
-				}`,
-				vars,
-				(d) => d.comments
-			),
-		])
+		const cursorVar = { attachments: 'afterA', issues: 'afterI', comments: 'afterC' }
+		const parts = {
+			attachments: `attachments(first: 100, after: $afterA, filter: { url: { startsWith: $prefix }, createdAt: { gt: $since } }) {
+				nodes { id url subtitle createdAt creator { email } issue { ${issueFields} } } pageInfo { hasNextPage endCursor } }`,
+			issues: `issues(first: 100, after: $afterI, filter: { description: { contains: $prefix }, updatedAt: { gt: $since } }) {
+				nodes { ${issueFields} description } pageInfo { hasNextPage endCursor } }`,
+			comments: `comments(first: 100, after: $afterC, filter: { body: { contains: $prefix }, createdAt: { gt: $since } }) {
+				nodes { id body createdAt user { email } issue { ${issueFields} } } pageInfo { hasNextPage endCursor } }`,
+		}
+		// One request for all three places; page further only where there's more (rare).
+		const first = await this.gql(
+			'BoardLinks',
+			`query BoardLinks($prefix: String!, $since: DateTimeOrDuration!, $afterA: String, $afterI: String, $afterC: String) {
+				${Object.values(parts).join('\n')}
+			}`,
+			vars
+		)
+		const rest = async (key) => {
+			const conn = first[key]
+			if (!conn.pageInfo?.hasNextPage) return conn.nodes
+			const v = cursorVar[key]
+			const more = await this.all(
+				'BoardLinksMore',
+				`query BoardLinksMore($prefix: String!, $since: DateTimeOrDuration!, $${v}: String) { ${parts[key]} }`,
+				{ ...vars, [v]: conn.pageInfo.endCursor },
+				(d) => d[key],
+				v
+			)
+			return [...conn.nodes, ...more]
+		}
+		const [attachments, issues, comments] = await Promise.all([rest('attachments'), rest('issues'), rest('comments')])
 		return [
 			...attachments
 				.filter((a) => a.subtitle !== CARD_SUBTITLE)

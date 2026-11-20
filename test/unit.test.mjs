@@ -1,6 +1,7 @@
 // Unit tests for the pure pieces. Run: npm test
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -107,7 +108,40 @@ describe('canChange (who may connect or disconnect Linear)', () => {
 describe('store', () => {
 	it('opens a fresh database and reopens it (migrations are repeatable)', () => {
 		const s = tempStore()
-		assert.equal(s.db.prepare('PRAGMA user_version').get().user_version, 2)
+		assert.equal(s.db.prepare('PRAGMA user_version').get().user_version, 3)
+	})
+
+	it('upgrades a database from before versioning, and rescans pasted links', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'bridge-test-'))
+		const path = join(dir, 'old.sqlite')
+		const old = new DatabaseSync(path)
+		old.exec(`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+			CREATE TABLE boards (board_id TEXT PRIMARY KEY, name TEXT, issue_key TEXT, issue_id TEXT, issue_title TEXT, issue_url TEXT,
+				link_error TEXT, linked_at INTEGER, server_clock INTEGER NOT NULL DEFAULT -1, seen_at INTEGER, active_at INTEGER, link_source TEXT, card_issue_id TEXT);
+			CREATE TABLE board_refs (board_id TEXT NOT NULL, issue_id TEXT NOT NULL, issue_key TEXT, issue_title TEXT, issue_url TEXT, at TEXT NOT NULL, PRIMARY KEY (board_id, issue_id));
+			CREATE TABLE comments (tldraw_id TEXT PRIMARY KEY, linear_id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, board_id TEXT NOT NULL,
+				direction TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_try_at INTEGER NOT NULL DEFAULT 0,
+				error TEXT, created_at INTEGER NOT NULL, done_at INTEGER);
+			INSERT INTO settings VALUES ('links_cursor', '2026-11-20T00:00:00Z'), ('linear_api_key', 'k');
+			INSERT INTO boards (board_id, name, issue_key, issue_id) VALUES ('b', 'Design review', 'OPS-57', 'i');
+			INSERT INTO comments VALUES ('comment:a', 'L', 't', 'b', 'to_linear', 'done', '{}', 0, 0, NULL, 1, 2);`)
+		old.close()
+		const s = openStore(path)
+		assert.equal(s.db.prepare('PRAGMA user_version').get().user_version, 3)
+		assert.equal(s.get('links_cursor'), null, 'pasted links get rescanned')
+		assert.equal(s.get('linear_api_key'), 'k', 'settings kept')
+		assert.equal(s.board('b').issue_key, 'OPS-57', 'boards kept')
+		assert.equal(s.comment('comment:a').queued_at, 2, 'existing comments get a queue time')
+	})
+
+	it('gives up after a day and lets a person retry', () => {
+		const s = tempStore()
+		s.addComment({ tldraw_id: 'comment:a', linear_id: 'L1', thread_id: 't', board_id: 'b', direction: 'to_linear', payload: {}, created_at: 1 })
+		s.markFailed('comment:a', 'nope')
+		assert.equal(s.oldestWaitingSince(), null, 'no longer counts as waiting')
+		assert.equal(s.failed().length, 1)
+		s.retryFailed()
+		assert.equal(s.comment('comment:a').status, 'pending')
 	})
 
 	it('backs off retries but never gives up', () => {
@@ -171,7 +205,8 @@ describe('Linear queries', () => {
 	const data = {
 		Viewer: { viewer: {}, organization: {} }, Teams: { teams: empty }, Users: { users: empty }, Issue: { issues: empty },
 		Comments: { comments: empty }, CommentCreate: { commentCreate: { comment: {} } }, CommentExists: { comments: empty },
-		LinkAttachments: { attachments: empty }, LinkDescriptions: { issues: empty }, LinkComments: { comments: empty },
+		BoardLinks: { attachments: empty, issues: empty, comments: { nodes: [], pageInfo: { hasNextPage: true, endCursor: 'c' } } },
+		BoardLinksMore: { comments: empty },
 		AttachmentCreate: { attachmentCreate: { success: true } },
 	}
 	const linear = new Linear('key', { url: 'http://unused' })
@@ -194,5 +229,28 @@ describe('Linear queries', () => {
 			const errors = validate(schema, parse(query))
 			assert.deepEqual(errors.map((e) => e.message), [], `${name} is valid`)
 		}
+	})
+})
+
+describe('Linear quota', () => {
+	const respond = (status, headers, body) => async () => new Response(JSON.stringify(body), { status, headers })
+	it('tracks the quota and notices when it runs low', async () => {
+		const reset = Date.now() + 60_000
+		globalThis.fetch = respond(200, { 'x-ratelimit-requests-limit': '2500', 'x-ratelimit-requests-remaining': '300', 'x-ratelimit-requests-reset': String(reset) }, { data: { teams: { nodes: [], pageInfo: {} } } })
+		const l = new Linear('k', { url: 'http://x' })
+		await l.teams()
+		assert.equal(l.rate.remaining, 300)
+		assert.equal(l.quotaLow, true)
+	})
+	it('pauses after "too many requests" without calling Linear again', async () => {
+		let calls = 0
+		globalThis.fetch = async () => {
+			calls++
+			return new Response(JSON.stringify({ errors: [{ message: 'slow down', extensions: { code: 'RATELIMITED' } }] }), { status: 400, headers: { 'x-ratelimit-requests-reset': String(Date.now() + 60_000) } })
+		}
+		const l = new Linear('k', { url: 'http://x' })
+		await assert.rejects(l.teams(), /too many requests/)
+		await assert.rejects(l.teams(), /slow down/)
+		assert.equal(calls, 1)
 	})
 })

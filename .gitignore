@@ -7,3 +7,5 @@ captures/raw/
 .env
 *.local.*
 bridge-data/
+office-data-mock/
+office-data*.log

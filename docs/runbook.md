@@ -4,9 +4,10 @@
 
 - **An alert email.** An uptime monitor checks `<server>/linear/health` every few minutes. The check fails when the bridge is down, can't reach Linear or tldraw office, can't open a linked board, or has any comment waiting more than 10 minutes. Setup is in [Alerts](#alerts).
 - **The `/linear` page.** A green "Syncing normally" bar shows when the last comment went each way. A red bar lists what's wrong in plain words.
-- **A failed daily check on GitHub.** Every day, CI re-tests the bridge against Linear's current API and checks for a newer tldraw office. GitHub emails the repo owner if either fails.
+- **A failed daily check on GitHub.** Every day, CI re-tests the bridge against Linear's current API and checks for a newer tldraw office. GitHub emails the repo owner if either fails. GitHub turns scheduled checks off after 60 days without commits; it emails a warning first, and one click turns them back on.
+- **The bridge restarts itself** when something unexpected happens or a job is stuck for 5 minutes. It picks up where it left off.
 
-Nothing is lost while it's broken. Every comment waits in the bridge's outbox and goes through once the problem is fixed.
+While it's broken, comments wait in the bridge's outbox and go through once the problem is fixed. If a comment still can't sync after a day of retrying, the bridge sets it aside under **Couldn't sync** on the settings page, with the error and a **Retry** button. That way one hopeless comment doesn't keep the alert red forever. What never syncs by design is listed in the README.
 
 ## Syncing stopped: what to do
 
@@ -14,12 +15,13 @@ Open `<server>/linear` first. The red bar says which case you're in.
 
 | The page says | Do this |
 |---|---|
-| The page doesn't load, or says "The Linear bridge isn't running" | Restart it: `sudo systemctl restart tldraw-linear-bridge` (locally: `npm start`). It catches up on its own. If it keeps stopping, run `journalctl -u tldraw-linear-bridge -n 200` and send the output to whoever maintains it. |
+| The page doesn't load, or says "The Linear bridge isn't running" | It normally restarts itself within seconds (systemd unit: `deploy/tldraw-linear-bridge.service`). If it doesn't: `sudo systemctl restart tldraw-linear-bridge` (locally: `npm start`). It catches up on its own. If it keeps stopping, run `journalctl -u tldraw-linear-bridge -n 200` and send the output to whoever maintains it. |
 | "Linear rejected the key" | The key was revoked or expired, or its owner left. Click **Disconnect**, then connect again with a new key. Waiting comments go through afterwards. |
 | "Can't check Linear …" | Linear is down or unreachable. Check [linearstatus.com](https://linearstatus.com). Nothing to do; it resumes on its own. |
 | "Can't reach tldraw office" | tldraw office is down: `sudo systemctl status office-server`, and restart it if needed. |
 | "Can't connect to board …" | Usually a tldraw office update changed something. See [Upgrading tldraw office](#upgrading-tldraw-office). If tldraw office wasn't updated, restart the bridge. |
 | "A comment has been waiting …" | The **Waiting to sync** list shows each comment and why it's waiting. Click **Retry now**. If the same error keeps coming back, send it to the maintainer. |
+| "… couldn't sync after a day of retrying" | Listed under **Couldn't sync** with the error. Fix the cause (often a deleted ticket, or a revoked key), then click **Retry these**. |
 | All green, but a comment still didn't sync | Check that the board is linked: it should be listed under **Linked boards**. Threads only sync on linked boards, and a resolved thread doesn't come over. If it's linked and still missing, it's a bug: send the board link and roughly when the comment was made. |
 
 ## Alerts
@@ -49,8 +51,15 @@ The bridge relies on parts of tldraw office that aren't documented, so updates a
 
 ## Backups
 
-Back up these nightly, together:
+Back up nightly, together:
 - tldraw office's data folder;
-- `bridge-data/bridge.sqlite`, which holds the Linear key, so keep backups private.
+- the bridge's database. Copy it with SQLite's backup command, not `cp`, because recent changes can still be in its `-wal` file: `sqlite3 bridge-data/bridge.sqlite ".backup '/backups/bridge-$(date +%F).sqlite'"`. It holds the Linear key, so keep backups private.
 
-Restoring the bridge database from an older backup is safe: anything newer is treated as not yet synced and checked again. Comments that already reached the other side are recognised by their ids and not posted twice.
+**Restoring the bridge's database** from an older backup (or losing it entirely) is safe for comments made after 2026-11-20. Since then, each comment's id on the other side is derived from the comment itself, so re-syncing finds the copies that already exist rather than posting new ones. Tests cover this in both directions. Comments synced before that date used random ids and could be posted again after a restore.
+
+## Known limits
+
+- Removing a board's link from a ticket doesn't unlink the board. Paste it into another ticket, or put a ticket ID in the board's name.
+- If a board is copied with its record ids intact (e.g. exported and imported again), the bridge treats the copy's comments as the original's.
+- After the bridge's database is restored, a link in a ticket *description* counts as just seen, so it can win over a newer link pasted in a comment. Re-paste the link where you want it.
+- Linear's limit is 2,500 requests an hour per person, shared with the person's other tools. The bridge uses about 10% of it and slows down on its own if the quota runs low. A Linear app connection (production) gets its own, separate quota.

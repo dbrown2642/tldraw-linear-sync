@@ -116,8 +116,9 @@ export function bridgeHooks({
 		async middleware({ request, ip }) {
 			const url = new URL(request.url)
 			if (url.pathname.startsWith('/connect/')) {
-				const person = isBridge(request, ip) ? null : personOf(request, url)
-				if (person) logConnection({ boardId: url.pathname.split('/')[2], person, at: Date.now() })
+				// Log every connection, including ones without a sign-in (person: null, e.g. a share
+				// link): the bridge must know when it can't tell who a new device belongs to.
+				if (!isBridge(request, ip)) logConnection({ boardId: url.pathname.split('/')[2], person: personOf(request, url), at: Date.now() })
 				return null
 			}
 			if (url.pathname === '/_bridge/whoami') {
