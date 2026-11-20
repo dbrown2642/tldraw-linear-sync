@@ -1,65 +1,75 @@
-# Runbook: tldraw office ↔ Linear bridge
+# Runbook
 
-## How you'll know something's wrong
+Operating tldraw office and the Linear bridge. Installation: [deploy.md](deploy.md).
 
-- **An alert email.** An uptime monitor checks `<server>/linear/health` every few minutes. The check fails when the bridge is down, can't reach Linear or tldraw office, can't open a linked board, or has any comment waiting more than 10 minutes. Setup is in [Alerts](#alerts).
-- **The `/linear` page.** A green "Syncing normally" bar shows when the last comment went each way. A red bar lists what's wrong in plain words.
-- **A failed daily check on GitHub.** Every day, CI re-tests the bridge against Linear's current API and checks for a newer tldraw office. GitHub emails the repo owner if either fails. GitHub turns scheduled checks off after 60 days without commits; it emails a warning first, and one click turns them back on.
-- **The bridge restarts itself** when something unexpected happens or a job is stuck for 5 minutes. It picks up where it left off.
+## Detecting problems
 
-While it's broken, comments wait in the bridge's outbox and go through once the problem is fixed. If a comment still can't sync after a day of retrying, the bridge sets it aside under **Couldn't sync** on the settings page, with the error and a **Retry** button. That way one hopeless comment doesn't keep the alert red forever. What never syncs by design is listed in the README.
+- **Uptime monitor.** It checks `https://<server>/linear/health`, which returns 503 when any of the following holds:
+  - Linear is not connected;
+  - Linear rejected the credentials;
+  - checking Linear or reaching tldraw office has failed for 3 minutes;
+  - a linked board has been disconnected for 2 minutes;
+  - a comment has waited more than 10 minutes;
+  - a comment moved to Failed in the last 24 hours.
+- **`/linear` status page.** "Status" shows "Healthy", or the problems in detail. It also shows the time of the last delivery in each direction.
+- **GitHub checks.**
+  - On every push, and daily, CI runs the tests, validates the Linear queries against Linear's current schema, and reports a newer tldraw office release.
+  - GitHub emails the repository owner when a run fails.
+  - GitHub disables scheduled runs after 60 days without commits, and emails a warning first.
+- **Self-restart.** The bridge exits after an unexpected error, or when a job has run for 5 minutes. systemd restarts it within 2 seconds.
 
-## Syncing stopped: what to do
+Comments that cannot be delivered wait in the bridge's outbox and are retried, with delays up to 10 minutes. A comment that still fails after 24 hours moves to **Failed** on the status page and stays there until someone clicks **Retry**. Restarts and downtime don't lose or duplicate comments: each comment's id on the other side is derived from the comment itself.
 
-Open `<server>/linear` first. The red bar says which case you're in.
+## When syncing stops
 
-| The page says | Do this |
+| Status on `/linear` | Action |
 |---|---|
-| The page doesn't load, or says "The Linear bridge isn't running" | It normally restarts itself within seconds (systemd unit: `deploy/tldraw-linear-bridge.service`). If it doesn't: `sudo systemctl restart tldraw-linear-bridge` (locally: `npm start`). It catches up on its own. If it keeps stopping, run `journalctl -u tldraw-linear-bridge -n 200` and send the output to whoever maintains it. |
-| "Linear rejected the key" | The key was revoked or expired, or its owner left. Click **Disconnect**, then connect again with a new key. Waiting comments go through afterwards. |
-| "Can't check Linear …" | Linear is down or unreachable. Check [linearstatus.com](https://linearstatus.com). Nothing to do; it resumes on its own. |
-| "Can't reach tldraw office" | tldraw office is down: `sudo systemctl status office-server`, and restart it if needed. |
-| "Can't connect to board …" | Usually a tldraw office update changed something. See [Upgrading tldraw office](#upgrading-tldraw-office). If tldraw office wasn't updated, restart the bridge. |
-| "A comment has been waiting …" | The **Waiting to sync** list shows each comment and why it's waiting. Click **Retry now**. If the same error keeps coming back, send it to the maintainer. |
-| "… couldn't sync after a day of retrying" | Listed under **Couldn't sync** with the error. Fix the cause (often a deleted ticket, or a revoked key), then click **Retry these**. |
-| All green, but a comment still didn't sync | Check that the board is linked: it should be listed under **Linked boards**. Threads only sync on linked boards, and a resolved thread doesn't come over. If it's linked and still missing, it's a bug: send the board link and roughly when the comment was made. |
-
-## Alerts
-
-Set up once, after the server is live:
-
-1. Create a free monitor (UptimeRobot, Better Stack, or similar) of type **HTTP**, pointed at `https://<server>/linear/health`. Check every 5 minutes, and alert when the status isn't 200.
-2. Send alerts to the people who should hear about it, by email. Don't send them to Linear: an alert that Linear is broken can't reach anyone through Linear.
-
-The health URL is public, so it shows no board names, ticket names, or people.
+| Page shows "Linear sync is unavailable: the bridge process is not running." | `sudo systemctl status tldraw-linear-bridge`. If it isn't restarting, run `journalctl -u tldraw-linear-bridge -n 200` and send the output to the maintainer. |
+| "Linear rejected the credentials" / "The Linear app was uninstalled" | Click **Disconnect**, then **Connect Linear**. |
+| "Checking Linear … has failed" | Linear is unreachable. Check <https://linearstatus.com>. Syncing resumes on its own. |
+| "Reaching tldraw office has failed" | `sudo systemctl status tldraw-office`; `sudo systemctl restart tldraw-office`. |
+| "Not connected to board …" | If tldraw office was just upgraded, roll back (see [Upgrading tldraw office](#upgrading-tldraw-office)). Otherwise restart the bridge. |
+| "The oldest waiting comment has waited …" | The **Waiting** table lists each comment and its last error. Click **Retry now**. If the error persists, send it to the maintainer. |
+| "… moved to Failed" | The **Failed** table lists the errors. Resolve the cause (e.g. a deleted issue, revoked access), then click **Retry failed and waiting comments**. |
+| Healthy, but a comment did not sync | Check **Linked boards**. Only linked boards sync, and resolved threads are not copied when a board is first linked. If the board is linked, report the board link and the time of the comment. |
 
 ## Shipping a fix
 
-1. The fix goes into the GitHub repo with a test that reproduces the bug. CI runs every check.
-2. On the server: `cd /opt/tldraw-linear-bridge && git pull && npm ci && sudo systemctl restart tldraw-linear-bridge`.
-3. Open `/linear` and confirm the bar is green.
+1. The fix lands in the repository with a test that reproduces the problem, and CI passes.
+2. Copy the repository to the server, then run `sudo deploy/setup.sh` from it. Saved settings are reused.
+3. Check that `/linear` shows "Healthy".
 
-Restarts are safe: comments made in the meantime are picked up when the bridge starts again. To undo a bad release, run `git checkout <previous commit>` and restart.
+To roll back, run `setup.sh` from the previous version.
 
 ## Upgrading tldraw office
 
-The bridge relies on parts of tldraw office that aren't documented, so updates are pinned (`office-server.lock.json`) and never automatic. When the daily check says a new version is out:
+The bridge depends on undocumented parts of tldraw office (see [findings.md](findings.md)), so the version is pinned in `office-server.lock.json` and never updated automatically.
 
-1. Change `version`, `url` and `sha256` in `office-server.lock.json` to the new release. Each release has a `server-vX` tag, and its checksum is in `office-server.js.sha256`.
-2. Run the end-to-end test against it: `rm vendor/office-server.js && npm run fetch-office && npm run start:mock`, then `npm run test:e2e` in another terminal.
-3. If everything passes, deploy the new tldraw office and the lock file together. If something fails, stay on the old version and fix the bridge first. `docs/findings.md` describes what the bridge depends on.
+1. Set `version`, `url` and `sha256` in `office-server.lock.json` to the new release. The URL has the form `…/releases/download/server-v<version>/office-server.js`, and the checksum is in the release's `office-server.js.sha256`.
+2. Push. CI runs every test against the new build.
+3. If CI passes, deploy (see [Shipping a fix](#shipping-a-fix)). If not, keep the old version until the bridge is fixed.
+
+Upgrade the desktop app at around the same time. tldraw notes that the app can't open files that use features its version doesn't have.
 
 ## Backups
 
-Back up nightly, together:
-- tldraw office's data folder;
-- the bridge's database. Copy it with SQLite's backup command, not `cp`, because recent changes can still be in its `-wal` file: `sqlite3 bridge-data/bridge.sqlite ".backup '/backups/bridge-$(date +%F).sqlite'"`. It holds the Linear key, so keep backups private.
+`tldraw-backup.timer` runs `deploy/backup.sh` daily at 04:00 server time. The script:
+- stops both services, archives `/var/lib/tldraw-office` and `/var/lib/tldraw-linear-bridge` to `/var/backups/tldraw/tldraw-<date>.tgz`, and starts the services again (a few seconds of downtime);
+- keeps 14 archives.
 
-**Restoring the bridge's database** from an older backup (or losing it entirely) is safe for comments made after 2026-11-20. Since then, each comment's id on the other side is derived from the comment itself, so re-syncing finds the copies that already exist rather than posting new ones. Tests cover this in both directions. Comments synced before that date used random ids and could be posted again after a restore.
+Archives contain Linear credentials, so the folder is readable by root only. Lightsail's automatic snapshots back up the whole server separately.
 
-## Known limits
+To restore:
+1. `sudo systemctl stop tldraw-linear-bridge tldraw-office`
+2. `sudo tar -C /var/lib -xzf /var/backups/tldraw/tldraw-<date>.tgz`
+3. `sudo systemctl start tldraw-office tldraw-linear-bridge`
 
-- Removing a board's link from a ticket doesn't unlink the board. Paste it into another ticket, or put a ticket ID in the board's name.
-- If a board is copied with its record ids intact (e.g. exported and imported again), the bridge treats the copy's comments as the original's.
-- After the bridge's database is restored, a link in a ticket *description* counts as just seen, so it can win over a newer link pasted in a comment. Re-paste the link where you want it.
-- Linear's limit is 2,500 requests an hour per person, shared with the person's other tools. The bridge uses about 10% of it and slows down on its own if the quota runs low. A Linear app connection (production) gets its own, separate quota.
+Board edits made after the backup are lost. Comments made after the backup are synced again without duplicates, as long as they were made after 2026-11-20; comments synced before that date used random ids, so they can be posted again.
+
+## Known limitations
+
+- Removing a board's link from an issue does not unlink the board. Paste the link into another issue, or put an issue identifier in the board name.
+- A board copied with its record ids intact (for example exported and imported again) is treated as the original.
+- After a restore, a link in an issue description counts as pasted at restore time, so it can take precedence over a link pasted in a comment more recently.
+- Linear allows 2,500 requests per hour per person for API keys, and 5,000 for an app. The bridge uses about 250 per hour (comments every 20 s, board links every minute, people every 10 minutes), or about 100 when the webhook is configured (comments every 2 minutes). When fewer than a quarter remain, the board-link and people checks pause; comment checks and sending continue.
+- Rich text is converted between tldraw and Markdown for paragraphs, line breaks, lists, bold, italic, code, links and mentions. Other formatting is sent as plain text.

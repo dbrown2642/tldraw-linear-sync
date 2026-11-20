@@ -1,8 +1,19 @@
-// A fake Linear GraphQL API for tests. Speaks only the operations src/linear.mjs sends.
-// Extra endpoints: GET /_mock/comments, POST /_mock/comment {issue, body, parentId?, userEmail},
-// POST /_mock/describe {issue, description}.
+// A fake Linear for tests: the GraphQL operations the bridge sends, OAuth (authorize page, token
+// endpoint with PKCE and rotating refresh tokens), and signed webhooks.
+//
+// Test-only endpoints:
+//   GET  /_mock/comments                          everything recorded
+//   POST /_mock/comment  {issue, body, parentId?, userEmail}   a comment made in Linear
+//   POST /_mock/describe {issue, description}     edit an issue description
+// Environment: MOCK_PORT (3399), MOCK_CLIENT_ID / MOCK_CLIENT_SECRET (mock-client / mock-secret),
+// MOCK_TOKEN_TTL seconds (86399), MOCK_WEBHOOK_URL and MOCK_WEBHOOK_SECRET (webhooks off if unset).
+import { createHash, createHmac, randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
-import { randomUUID } from 'node:crypto'
+
+const env = process.env
+const CLIENT_ID = env.MOCK_CLIENT_ID ?? 'mock-client'
+const CLIENT_SECRET = env.MOCK_CLIENT_SECRET ?? 'mock-secret'
+const TOKEN_TTL = Number(env.MOCK_TOKEN_TTL ?? 86399)
 
 const org = { name: 'Acme (mock)', urlKey: 'acme' }
 const users = [
@@ -10,81 +21,152 @@ const users = [
 	{ id: 'u-bob', name: 'Bob Test', displayName: 'bob', email: 'bob@example.test', active: true },
 	{ id: 'u-dana', name: 'Dana Linear-only', displayName: 'dana', email: 'dana@example.test', active: true },
 ].map((u) => ({ ...u, url: `https://linear.app/${org.urlKey}/profiles/${u.displayName}` }))
-const viewer = users[0]
+const appUser = { id: 'u-app', name: 'tldraw (mock app)', displayName: 'tldraw', email: null, active: true }
 const teams = [{ id: 't-eng', key: 'ENG', name: 'Engineering' }]
 const issues = [1, 2, 3].map((n) => ({ id: `i-eng-${n}`, identifier: `ENG-${n}`, title: `Mock ticket ${n}`, url: `https://linear.app/acme/issue/ENG-${n}` }))
-const comments = []
 const issueOf = (id) => issues.find((i) => i.id === id)
-const attachments = [] // { issueId, url, title, subtitle, createdAt }
+const comments = []
+const attachments = []
 const calls = []
+const codes = new Map() // code -> { email, actor, challenge, redirectUri }
+const tokens = new Map() // access token -> { email, actor, expires }
+const refreshes = new Map() // refresh token -> { email, actor }
+let appInstalled = false
 
+const empty = { hasNextPage: false, endCursor: null }
 const handlers = {
-	Viewer: () => ({ viewer, organization: org }),
-	Teams: () => ({ teams: { nodes: teams, pageInfo: { hasNextPage: false } } }),
-	Users: () => ({ users: { nodes: users, pageInfo: { hasNextPage: false } } }),
+	Viewer: (_, who) => ({ viewer: who, organization: org }),
+	SignInViewer: (_, who) => ({ viewer: who, organization: org }),
+	Teams: () => ({ teams: { nodes: teams, pageInfo: empty } }),
+	Users: () => ({ users: { nodes: users, pageInfo: empty } }),
 	Issue: ({ key, number }) => ({ issues: { nodes: issues.filter((i) => i.identifier === `${key}-${number}`) } }),
 	CommentExists: ({ id }) => ({ comments: { nodes: comments.filter((c) => c.id === id) } }),
+	CommentById: ({ id }) => ({ comments: { nodes: comments.filter((c) => c.id === id) } }),
 	Comments: ({ ids, since }) => ({
-		comments: {
-			nodes: comments.filter((c) => ids.includes(c.issue.id) && c.createdAt > since).sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
-			pageInfo: { hasNextPage: false, endCursor: null },
-		},
+		comments: { nodes: comments.filter((c) => ids.includes(c.issue.id) && c.createdAt > since).sort((a, b) => a.createdAt.localeCompare(b.createdAt)), pageInfo: empty },
 	}),
 	BoardLinks: ({ prefix, since }) => ({
-		attachments: {
-			nodes: attachments.filter((a) => a.url.startsWith(prefix) && a.createdAt > since).map((a) => ({ ...a, issue: issueOf(a.issueId) })),
-			pageInfo: { hasNextPage: false },
-		},
-		issues: { nodes: issues.filter((i) => i.description?.includes(prefix) && i.updatedAt > since), pageInfo: { hasNextPage: false } },
-		comments: {
-			nodes: comments.filter((c) => c.body.includes(prefix) && c.createdAt > since).map((c) => ({ ...c, issue: issueOf(c.issue.id) })),
-			pageInfo: { hasNextPage: false },
-		},
+		attachments: { nodes: attachments.filter((a) => a.url.startsWith(prefix) && a.createdAt > since).map((a) => ({ ...a, issue: issueOf(a.issueId) })), pageInfo: empty },
+		issues: { nodes: issues.filter((i) => i.description?.includes(prefix) && i.updatedAt > since), pageInfo: empty },
+		comments: { nodes: comments.filter((c) => c.body.includes(prefix) && c.createdAt > since).map((c) => ({ ...c, issue: issueOf(c.issue.id) })), pageInfo: empty },
 	}),
-	AttachmentCreate: ({ input }) => {
+	AttachmentCreate: ({ input }, who) => {
 		const existing = attachments.find((a) => a.issueId === input.issueId && a.url === input.url)
 		if (existing) Object.assign(existing, input)
-		else attachments.push({ ...input, id: randomUUID(), createdAt: new Date().toISOString(), creator: { email: viewer.email } })
+		else attachments.push({ ...input, id: randomUUID(), createdAt: new Date().toISOString(), creator: { email: who.email } })
 		return { attachmentCreate: { success: true } }
 	},
-	CommentCreate: ({ input }) => {
+	CommentCreate: ({ input }, who) => {
 		if (comments.some((c) => c.id === input.id)) throw new Error('Comment with this id already exists')
 		if (input.parentId && !comments.some((c) => c.id === input.parentId)) throw new Error('Parent comment not found')
-		const c = add({ id: input.id, issueId: input.issueId, body: input.body, parentId: input.parentId, user: viewer })
+		if (input.createAsUser && who !== appUser) throw new Error('createAsUser requires an app actor')
+		const c = add({ id: input.id, issueId: input.issueId, body: input.body, parentId: input.parentId, user: who, createAsUser: input.createAsUser })
 		return { commentCreate: { success: true, comment: { id: c.id, url: `https://linear.app/acme/comment/${c.id}` } } }
 	},
 }
-function add({ id = randomUUID(), issueId, body, parentId, user }) {
-	const c = { id, body, createdAt: new Date().toISOString(), parent: parentId ? { id: parentId } : null, issue: { id: issueId }, user: { id: user.id, name: user.name, email: user.email } }
+
+function add({ id = randomUUID(), issueId, body, parentId, user, createAsUser }) {
+	const c = {
+		id, body, createdAt: new Date().toISOString(), parent: parentId ? { id: parentId } : null, issue: { id: issueId },
+		user: { id: user.id, name: user.name, email: user.email }, ...(createAsUser && { createAsUser }),
+	}
 	comments.push(c)
+	sendWebhook(c)
 	return c
 }
+
+function sendWebhook(c) {
+	if (!env.MOCK_WEBHOOK_URL || !env.MOCK_WEBHOOK_SECRET || !appInstalled) return
+	const body = JSON.stringify({
+		action: 'create', type: 'Comment', createdAt: c.createdAt, webhookTimestamp: Date.now(),
+		data: { id: c.id, body: c.body, issueId: c.issue.id, parentId: c.parent?.id, userId: c.user.id, createdAt: c.createdAt },
+	})
+	const signature = createHmac('sha256', env.MOCK_WEBHOOK_SECRET).update(body).digest('hex')
+	fetch(env.MOCK_WEBHOOK_URL, { method: 'POST', headers: { 'content-type': 'application/json; charset=utf-8', 'linear-signature': signature, 'linear-event': 'Comment', 'linear-delivery': randomUUID() }, body }).catch(() => {})
+}
+
+/** Who a request is from: the personal API key is Alice's; OAuth tokens are whoever approved. */
+function identify(authorization = '') {
+	if (authorization === 'lin_api_mock') return users[0]
+	const t = tokens.get(authorization.replace(/^Bearer /, ''))
+	if (!t || t.expires < Date.now()) return null
+	return t.actor === 'app' ? appUser : users.find((u) => u.email === t.email)
+}
+
+function issueTokens(email, actor) {
+	const access = `tok-${randomUUID()}`
+	const refresh = `ref-${randomUUID()}`
+	tokens.set(access, { email, actor, expires: Date.now() + TOKEN_TTL * 1000 })
+	refreshes.set(refresh, { email, actor })
+	if (actor === 'app') appInstalled = true
+	return { access_token: access, token_type: 'Bearer', expires_in: TOKEN_TTL, scope: 'read', refresh_token: refresh }
+}
+
+const esc = (t) => String(t).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 
 const server = createServer((req, res) => {
 	let s = ''
 	req.on('data', (d) => (s += d))
 	req.on('end', () => {
-		const json = (status, body) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)) }
-		if (req.url === '/_mock/comments') return json(200, { comments, calls, attachments })
-		if (req.url === '/_mock/describe') {
+		const url = new URL(req.url ?? '/', 'http://mock')
+		const json = (status, body) => {
+			res.writeHead(status, { 'content-type': 'application/json' })
+			res.end(JSON.stringify(body))
+		}
+		if (url.pathname === '/_mock/comments') return json(200, { comments, calls, attachments })
+		if (url.pathname === '/_mock/comment') {
+			const b = JSON.parse(s)
+			const issue = issues.find((i) => i.identifier === b.issue)
+			return json(200, add({ issueId: issue.id, body: b.body, parentId: b.parentId, user: users.find((u) => u.email === b.userEmail) }))
+		}
+		if (url.pathname === '/_mock/describe') {
 			const b = JSON.parse(s)
 			const issue = issues.find((i) => i.identifier === b.issue)
 			Object.assign(issue, { description: b.description, updatedAt: new Date().toISOString() })
 			return json(200, issue)
 		}
-		if (req.url === '/_mock/comment') {
-			const b = JSON.parse(s)
-			const issue = issues.find((i) => i.identifier === b.issue)
-			return json(200, add({ issueId: issue.id, body: b.body, parentId: b.parentId, user: users.find((u) => u.email === b.userEmail) }))
+		if (url.pathname === '/oauth/authorize') {
+			const q = url.searchParams
+			if (q.get('client_id') !== CLIENT_ID || q.get('code_challenge_method') !== 'S256') return json(400, { error: 'invalid_request' })
+			const choices = users.filter((u) => u.id !== 'u-dana').map((u) => {
+				const code = randomUUID()
+				codes.set(code, { email: u.email, actor: q.get('actor') ?? 'user', challenge: q.get('code_challenge'), redirectUri: q.get('redirect_uri') })
+				const back = new URL(q.get('redirect_uri') ?? '')
+				back.search = new URLSearchParams({ code, state: q.get('state') ?? '' }).toString()
+				return `<li><a href="${esc(back)}">Approve as ${esc(u.name)}</a></li>`
+			})
+			res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+			return res.end(`<!doctype html><title>Mock Linear: authorize</title><h1>Authorize (${esc(q.get('actor') ?? 'user')}, scopes ${esc(q.get('scope'))})</h1><ul>${choices.join('')}</ul>`)
+		}
+		if (url.pathname === '/oauth/token') {
+			const f = new URLSearchParams(s)
+			if (f.get('client_id') !== CLIENT_ID || f.get('client_secret') !== CLIENT_SECRET) return json(401, { error: 'invalid_client' })
+			if (f.get('grant_type') === 'authorization_code') {
+				const c = codes.get(f.get('code') ?? '')
+				codes.delete(f.get('code') ?? '')
+				const verified = c && createHash('sha256').update(f.get('code_verifier') ?? '').digest('base64url') === c.challenge
+				if (!verified || c.redirectUri !== f.get('redirect_uri')) return json(400, { error: 'invalid_grant' })
+				return json(200, issueTokens(c.email, c.actor))
+			}
+			if (f.get('grant_type') === 'refresh_token') {
+				const r = refreshes.get(f.get('refresh_token') ?? '')
+				refreshes.delete(f.get('refresh_token') ?? '') // rotated: each refresh token works once
+				if (!r) return json(400, { error: 'invalid_grant' })
+				return json(200, issueTokens(r.email, r.actor))
+			}
+			return json(400, { error: 'unsupported_grant_type' })
 		}
 		const { operationName, variables } = JSON.parse(s || '{}')
 		calls.push(operationName)
-		if (req.headers.authorization !== 'lin_api_mock') return json(400, { errors: [{ message: 'Authentication required, not authenticated', extensions: { code: 'AUTHENTICATION_ERROR' } }] })
+		const who = identify(req.headers.authorization)
+		if (!who) return json(401, { errors: [{ message: 'Authentication required, not authenticated', extensions: { code: 'AUTHENTICATION_ERROR' } }] })
+		const handler = handlers[operationName]
+		if (!handler) return json(400, { errors: [{ message: `mock: unknown operation ${operationName}` }] })
 		try {
-			json(200, { data: handlers[operationName](variables ?? {}) })
+			json(200, { data: handler(variables ?? {}, who) })
 		} catch (e) {
 			json(200, { errors: [{ message: e.message }] })
 		}
 	})
 })
-server.listen(Number(process.env.MOCK_PORT ?? 3399), '127.0.0.1', () => console.log('mock Linear on', server.address().port))
+server.listen(Number(env.MOCK_PORT ?? 3399), '127.0.0.1', () => console.log('mock Linear on', server.address().port))

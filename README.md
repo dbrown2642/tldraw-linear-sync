@@ -1,59 +1,61 @@
-# tldraw office ↔ Linear comments
+# tldraw office ↔ Linear comment sync
 
-Comments on tldraw office boards show up on Linear tickets, so people get Linear's notifications. Replies in Linear come back to the board.
+Copies comment threads between tldraw office boards and Linear issues, in both directions.
 
-## Using it
+## Behavior
 
-1. **Connect Linear, once per server.** Open `<your tldraw office address>/linear`, e.g. http://localhost:3333/linear. Paste a Linear personal API key and click Connect. Whoever connects can disconnect later.
-2. **Link a board** by pasting its link (Share → Copy link) into the Linear ticket: the description, a comment, or the ticket's links. The ticket gets a card for the board, and the board's open threads come over. A ticket ID in the board's name (`ENG-123 Ingestion flow`) also works. Invite-only boards can only be linked by someone who can open them.
-3. **Comment as usual.**
-   - **Board → Linear:**
-     - Each new thread on a linked board becomes a comment on the ticket, under the author's name, with a link back to the spot on the board.
-     - Replies nest under it.
-     - @mentions of people with a Linear account become real Linear mentions.
-     - The board's owner is cc'd when someone else starts a thread.
-   - **Linear → board:**
-     - Replies in Linear land in the board thread.
-     - A new top-level comment on the ticket becomes a new thread, pinned just above-left of the board's content.
+- **Linking.** A board is linked to an issue when either:
+  - its link is pasted into the issue (description, comment, or links) by someone who can open the board; the most recently pasted link applies;
+  - its name contains the issue identifier (`ENG-123`); this takes precedence.
 
-What doesn't sync, by design:
-- boards that aren't linked;
-- resolved threads (when a board is first linked);
-- older Linear comments: comments made on the ticket before the board was linked stay in Linear;
-- edits, deletes, reactions, resolving threads and attachments.
+  The issue then shows a link to the board.
+- **Board to Linear.**
+  - Each thread becomes a comment on the issue, with a link to the thread's location on the board.
+  - Replies are nested under it.
+  - @mentions of people with a Linear account become Linear mentions.
+  - The board owner is mentioned (cc) on new threads started by others.
+  - When a board is linked, its unresolved threads are copied without sending mention notifications.
+- **Linear to board.**
+  - Replies are added to the board thread.
+  - A new top-level comment on the issue becomes a new thread, placed above and to the left of the board's content.
+- **Authors.**
+  - Connected as the Linear app, comments appear in Linear as "<author> (via <app>)".
+  - Connected with an API key, they are posted as the key's owner, with the author's name in bold.
+- **Not synced:** unlinked boards; resolved threads when a board is first linked; Linear comments made before the board was linked; edits, deletions, reactions, resolving, attachments.
 
-The `/linear` page shows whether syncing is healthy, when the last comment went each way, linked boards, anything waiting to sync, and recent activity. Waiting comments retry on their own and are never dropped. `/linear/health` is for an uptime monitor. When something breaks, see [docs/runbook.md](docs/runbook.md).
+`/linear` shows the connection, health, linked boards, waiting and failed comments, and activity. `/linear/health` is for uptime monitoring. See [docs/runbook.md](docs/runbook.md).
 
-## Running it (local)
+## Running locally
 
-Needs Node 22.13+ (`mise install`).
+Requires Node.js 22.13+ (`mise install`).
 
 ```sh
 npm install
-npm run fetch-office # the pinned tldraw office build (office-server.lock.json), checksum-verified
-npm start            # tldraw office on :3333 + the bridge; open http://localhost:3333/linear
-npm run start:mock   # same, but against a fake Linear (dev/mock-linear.mjs, key: lin_api_mock)
-npm run check        # type check + unit, fault and scenario tests (no servers needed)
-npm run test:e2e     # end-to-end test; needs `npm run start:mock` running
+npm run fetch-office  # pinned tldraw office build, checksum-verified
+npm start             # real Linear (API key), development sign-in: http://localhost:3333/linear
+npm run start:mock    # fake Linear, API key, development sign-in (separate data)
+npm run start:oauth   # fake Linear, production setup: Sign in with Linear, app, webhook (separate data)
 ```
 
-CI (`.github/workflows/ci.yml`) runs all of it on every push and once a day. The daily run also re-checks the Linear queries against Linear's current schema, and flags a new tldraw office release.
+## Tests
 
-The dev sign-in page lets you sign in as yourself (name + work email) or as a test person. Use your work email so Linear can match you.
+```sh
+npm run check            # type check; unit, fault and scenario tests; Linear schema validation
+npm run test:e2e         # browser end-to-end; requires `npm run start:mock`
+npm run test:e2e:oauth   # production path end-to-end; requires `npm run start:oauth`
+```
 
-## How it fits together
+CI (`.github/workflows/ci.yml`) runs all of these on every push and daily. It also runs `deploy/setup.sh` on a fresh Ubuntu 24.04 machine.
 
-- **`src/bridge-hooks.mjs`** goes into tldraw office's sign-in module (`auth.mjs`). It does three things:
-  - signs the bridge in, for local requests carrying `BRIDGE_SECRET`;
-  - records who opens each live connection, so the bridge can tell who wrote a comment (tldraw stamps comments with a per-device id);
-  - serves `/linear` behind tldraw office's own sign-in.
-- **`src/main.mjs`** is the bridge. It keeps a live-sync connection to each linked board using our own client (`src/sync-client.mjs`, no tldraw-licensed code), polls Linear every 10 s, and keeps its state in `bridge-data/bridge.sqlite`. That state includes an outbox, so restarts don't lose or duplicate comments.
+## Structure
 
-Phase 0 research: [docs/findings.md](docs/findings.md).
-
-## Not done yet (production)
-
-- Microsoft Entra sign-in. It replaces `dev/auth.mjs` and keeps the bridge hooks.
-- HTTPS (Caddy) on the Lightsail server.
-- A Linear webhook instead of polling.
-- A Linear OAuth app, so comments show as "Alice (via tldraw)" instead of being posted by the connecting person with the author's name in bold.
+| Path | Purpose |
+|---|---|
+| `src/bridge.mjs` | Sync engine: board connections, outbox, Linear polling and webhooks, health. |
+| `src/sync-client.mjs` | tldraw live-sync client (protocol v8); no tldraw-licensed code. |
+| `src/linear.mjs`, `src/linear-oauth.mjs` | Linear GraphQL client; OAuth with PKCE and token refresh. |
+| `src/store.mjs` | The bridge's SQLite state, with versioned migrations. |
+| `src/web.mjs` | `/linear` status page, `/health`, `/webhook`. |
+| `src/bridge-hooks.mjs`, `src/linear-signin.mjs` | Run inside tldraw office's sign-in module: bridge identity, connection log, `/linear` proxy, Sign in with Linear. |
+| `deploy/` | Server setup script, systemd units, backup, production sign-in module. |
+| `docs/` | [deploy.md](docs/deploy.md), [runbook.md](docs/runbook.md), [findings.md](docs/findings.md) (tldraw office internals). |

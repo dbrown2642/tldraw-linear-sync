@@ -1,0 +1,23 @@
+# tldraw office server. Installed by deploy/setup.sh.
+[Unit]
+Description=tldraw office server
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=tldraw
+EnvironmentFile=/etc/tldraw-office.env
+Environment=HOST=127.0.0.1 PORT=3333 OFFICE_DATA_DIR=/var/lib/tldraw-office LOG_FORMAT=json
+ExecStart=/usr/bin/node /opt/tldraw-linear-bridge/vendor/office-server.js serve /var/lib/tldraw-office
+Restart=always
+RestartSec=2
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tldraw-office
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

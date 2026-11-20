@@ -1,5 +1,6 @@
 // Start the bridge: `node src/main.mjs`. Settings come from the environment (see .env.example).
 import { Bridge } from './bridge.mjs'
+import { oauthConfig } from './linear-oauth.mjs'
 import { Office } from './office.mjs'
 import { openStore } from './store.mjs'
 import { startWeb } from './web.mjs'
@@ -17,7 +18,7 @@ let store
 const die = (what) => (err) => {
 	const message = `${what}: ${err?.stack ?? err}`
 	try {
-		store?.log('error', `The bridge crashed and is restarting. ${message}`)
+		store?.log('error', `Bridge restarting after an unexpected error: ${message}`)
 	} catch {
 		console.error(message)
 	}
@@ -28,9 +29,11 @@ process.on('unhandledRejection', die('unhandled rejection'))
 
 store = openStore(env.BRIDGE_DB ?? 'bridge-data/bridge.sqlite')
 const office = new Office({ origin: env.OFFICE_URL ?? 'http://127.0.0.1:3333', secret: env.BRIDGE_SECRET })
-const bridge = new Bridge({ store, office })
+const oauth = oauthConfig()
+const webhookSecret = env.LINEAR_WEBHOOK_SECRET || null
+const bridge = new Bridge({ store, office, oauth, webhookSecret })
 const port = Number(env.BRIDGE_PORT ?? 3334)
-startWeb({ bridge, port, secret: env.BRIDGE_SECRET })
+startWeb({ bridge, port, secret: env.BRIDGE_SECRET, oauth, webhookSecret })
 
 // tldraw office may still be starting; keep trying.
 for (let wait = 1000; ; wait = Math.min(wait * 2, 30_000)) {

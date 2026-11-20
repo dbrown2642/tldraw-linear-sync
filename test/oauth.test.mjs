@@ -1,0 +1,145 @@
+// Tests for the production pieces: webhook verification, app tokens, sign-in with Linear.
+import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { describe, it } from 'node:test'
+import { buildSchema, parse, validate } from 'graphql'
+import { Linear } from '../src/linear.mjs'
+import { PendingAuth } from '../src/linear-oauth.mjs'
+import { linearSignIn } from '../src/linear-signin.mjs'
+import { verifyWebhook } from '../src/web.mjs'
+
+const sign = (secret, body) => createHmac('sha256', secret).update(body).digest('hex')
+
+describe('webhook verification', () => {
+	const secret = 's3cret'
+	const body = JSON.stringify({ type: 'Comment', action: 'create', webhookTimestamp: 1_000_000, data: { id: 'c1' } })
+	it('accepts a correctly signed, recent delivery', () => {
+		assert.equal(verifyWebhook(secret, body, { 'linear-signature': sign(secret, body) }, 1_000_000 + 5_000)?.data.id, 'c1')
+	})
+	it('refuses a wrong signature', () => assert.equal(verifyWebhook(secret, body, { 'linear-signature': sign('other', body) }, 1_000_000), null))
+	it('refuses a modified body', () => assert.equal(verifyWebhook(secret, body.replace('c1', 'c2'), { 'linear-signature': sign(secret, body) }, 1_000_000), null))
+	it('refuses an old delivery (replay)', () => assert.equal(verifyWebhook(secret, body, { 'linear-signature': sign(secret, body) }, 1_000_000 + 61_000), null))
+	it('refuses a missing signature', () => assert.equal(verifyWebhook(secret, body, {}, 1_000_000), null))
+})
+
+describe('app tokens', () => {
+	const ok = (data) => new Response(JSON.stringify({ data }), { status: 200 })
+	it('refreshes shortly before expiry, once even when called in parallel, and saves the new pair', async () => {
+		let refreshes = 0
+		const saved = []
+		const credential = {
+			tokens: { accessToken: 'old', refreshToken: 'r1', expiresAt: Date.now() + 60_000, scope: 'read' },
+			refresh: async (rt) => {
+				refreshes++
+				assert.equal(rt, 'r1')
+				await new Promise((r) => setTimeout(r, 20))
+				return { accessToken: 'new', refreshToken: 'r2', expiresAt: Date.now() + 86_400_000, scope: 'read' }
+			},
+			onRefresh: (t) => saved.push(t),
+		}
+		const auth = []
+		globalThis.fetch = async (_url, init) => {
+			auth.push(init.headers.authorization)
+			return ok({ teams: { nodes: [], pageInfo: {} } })
+		}
+		const l = new Linear(credential, { url: 'http://x' })
+		await Promise.all([l.teams(), l.teams(), l.teams()])
+		assert.equal(refreshes, 1)
+		assert.deepEqual(saved.map((t) => t.refreshToken), ['r2'])
+		assert.ok(auth.every((a) => a === 'Bearer new'))
+	})
+	it('on 401, refreshes once and retries', async () => {
+		let calls = 0
+		globalThis.fetch = async (_url, init) => {
+			calls++
+			if (init.headers.authorization === 'Bearer stale') return new Response('{}', { status: 401 })
+			return ok({ teams: { nodes: [], pageInfo: {} } })
+		}
+		const credential = {
+			tokens: { accessToken: 'stale', refreshToken: 'r', expiresAt: Date.now() + 86_400_000, scope: '' },
+			refresh: async () => ({ accessToken: 'fresh', refreshToken: 'r2', expiresAt: Date.now() + 86_400_000, scope: '' }),
+			onRefresh: () => {},
+		}
+		await new Linear(credential, { url: 'http://x' }).teams()
+		assert.equal(calls, 2)
+	})
+	it('sends createAsUser only when connected as an app', async () => {
+		const inputs = []
+		globalThis.fetch = async (_url, init) => {
+			inputs.push(JSON.parse(init.body).variables.input)
+			return ok({ commentCreate: { comment: {} } })
+		}
+		await new Linear('lin_api_x', { url: 'http://x' }).createComment({ id: '1', issueId: 'i', body: 'b', createAsUser: 'Alice' })
+		const app = { tokens: { accessToken: 'a', refreshToken: 'r', expiresAt: Date.now() + 86_400_000, scope: '' }, refresh: async () => ({}), onRefresh: () => {} }
+		await new Linear(app, { url: 'http://x' }).createComment({ id: '2', issueId: 'i', body: 'b', createAsUser: 'Alice' })
+		assert.equal(inputs[0].createAsUser, undefined)
+		assert.equal(inputs[1].createAsUser, 'Alice')
+	})
+})
+
+describe('pending authorizations', () => {
+	it('work once', () => {
+		const p = new PendingAuth()
+		const { state } = p.start({ personId: 'a' })
+		assert.equal(p.take(state)?.personId, 'a')
+		assert.equal(p.take(state), null)
+	})
+	it('expire', () => {
+		const p = new PendingAuth(-1)
+		const { state } = p.start({})
+		assert.equal(p.take(state), null)
+	})
+})
+
+describe('sign in with Linear', () => {
+	const env = { LINEAR_CLIENT_ID: 'id', LINEAR_CLIENT_SECRET: 'secret', LINEAR_TOKEN_URL: 'http://x/token', LINEAR_AUTHORIZE_URL: 'http://x/authorize' }
+	const flow = async (orgKey, { active = true } = {}) => {
+		globalThis.fetch = async (url) =>
+			String(url).endsWith('/token')
+				? new Response(JSON.stringify({ access_token: 't', expires_in: 60 }))
+				: new Response(JSON.stringify({ data: { viewer: { name: 'Alice', email: 'Alice@X.test', active }, organization: { urlKey: orgKey } } }))
+		const signin = linearSignIn({ workspace: 'acme', apiUrl: 'http://x/graphql', env })
+		const start = await signin.middleware({ request: new Request('http://office/login?returnTo=/f/b1'), origin: 'http://office', signIn: () => null })
+		const state = new URL(start.headers.get('location')).searchParams.get('state')
+		let signedIn = null
+		const res = await signin.middleware({
+			request: new Request(`http://office/login/callback?code=c&state=${state}`),
+			origin: 'http://office',
+			signIn: (person, returnTo) => ((signedIn = { person, returnTo }), new Response(null, { status: 302 })),
+		})
+		return { res, signedIn }
+	}
+	it('signs in a member of the workspace by lower-cased email, and returns them where they were', async () => {
+		const { signedIn } = await flow('acme')
+		assert.deepEqual(signedIn, { person: { provider: 'linear', userId: 'alice@x.test', name: 'Alice' }, returnTo: '/f/b1' })
+	})
+	it('refuses members of other workspaces', async () => {
+		const { res, signedIn } = await flow('other')
+		assert.equal(signedIn, null)
+		assert.equal(res.status, 403)
+	})
+	it('refuses deactivated accounts', async () => {
+		const { res, signedIn } = await flow('acme', { active: false })
+		assert.equal(signedIn, null)
+		assert.equal(res.status, 403)
+	})
+	it('refuses a callback with an unknown state', async () => {
+		const signin = linearSignIn({ workspace: 'acme', apiUrl: 'http://x/graphql', env })
+		const res = await signin.middleware({ request: new Request('http://office/login/callback?code=c&state=forged'), origin: 'http://office', signIn: () => null })
+		assert.equal(res.status, 400)
+	})
+	it('leaves other requests alone', async () => {
+		const signin = linearSignIn({ workspace: 'acme', apiUrl: 'http://x/graphql', env })
+		assert.equal(await signin.middleware({ request: new Request('http://office/f/b1'), origin: 'http://office', signIn: () => null }), null)
+	})
+})
+
+describe('Linear queries outside the client', () => {
+	it('the sign-in query is valid', () => {
+		const schema = buildSchema(readFileSync(new URL('./fixtures/linear-schema.graphql', import.meta.url), 'utf8'), { assumeValidSDL: true })
+		const src = readFileSync(new URL('../src/linear-signin.mjs', import.meta.url), 'utf8')
+		const query = /query: '(query SignInViewer[^']+)'/.exec(src)[1]
+		assert.deepEqual(validate(schema, parse(query)).map((e) => e.message), [])
+	})
+})

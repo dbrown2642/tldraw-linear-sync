@@ -204,7 +204,7 @@ describe('Linear queries', () => {
 	const empty = { nodes: [], pageInfo: { hasNextPage: false } }
 	const data = {
 		Viewer: { viewer: {}, organization: {} }, Teams: { teams: empty }, Users: { users: empty }, Issue: { issues: empty },
-		Comments: { comments: empty }, CommentCreate: { commentCreate: { comment: {} } }, CommentExists: { comments: empty },
+		Comments: { comments: empty }, CommentCreate: { commentCreate: { comment: {} } }, CommentExists: { comments: empty }, CommentById: { comments: empty },
 		BoardLinks: { attachments: empty, issues: empty, comments: { nodes: [], pageInfo: { hasNextPage: true, endCursor: 'c' } } },
 		BoardLinksMore: { comments: empty },
 		AttachmentCreate: { attachmentCreate: { success: true } },
@@ -222,6 +222,7 @@ describe('Linear queries', () => {
 		await linear.commentsSince(['i'], '2026-01-01T00:00:00Z')
 		await linear.createComment({ id: 'x', issueId: 'i', body: 'b' })
 		await linear.commentExists('x')
+		await linear.comment('x')
 		await linear.linksTo('https://x/f/', '2026-01-01T00:00:00Z')
 		await linear.addBoardCard({ issueId: 'i', url: 'u', title: 't' })
 		assert.equal(new Set(sent.map((s) => s.name)).size, Object.keys(data).length, 'every query was exercised')

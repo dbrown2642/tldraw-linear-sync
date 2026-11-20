@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Set up (or upgrade) tldraw office + the Linear bridge on Ubuntu 24.04. Run as root from a copy
+# of this repository on the server. Safe to run again: re-running upgrades code and keeps data.
+#
+#   sudo DOMAIN=office.example.com LINEAR_WORKSPACE=example \
+#        LINEAR_CLIENT_ID=… LINEAR_CLIENT_SECRET=… LINEAR_WEBHOOK_SECRET=… \
+#        ADMIN_EMAILS=you@example.com deploy/setup.sh
+#
+# DOMAIN               address people use; its DNS record must already point at this server
+# LINEAR_WORKSPACE     Linear workspace URL key (linear.app/<key>); only its members can sign in
+# LINEAR_CLIENT_ID     from the Linear OAuth application
+# LINEAR_CLIENT_SECRET from the Linear OAuth application
+# LINEAR_WEBHOOK_SECRET  the application's webhook signing secret (optional; without it the
+#                      bridge polls Linear every 20 s instead)
+# ADMIN_EMAILS         comma-separated; server admins (own every board, manage the Linear connection)
+#
+# Values are saved in /etc/tldraw-office.env; on later runs, omitted values keep their saved value.
+set -euo pipefail
+
+[ "$(id -u)" = 0 ] || { echo "Run as root (sudo)." >&2; exit 1; }
+# Use the system Node.js installed below (the services run /usr/bin/node), not another one on PATH.
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+SRC=$(cd "$(dirname "$0")/.." && pwd)
+APP=/opt/tldraw-linear-bridge
+OFFICE_DATA=/var/lib/tldraw-office
+BRIDGE_DATA=/var/lib/tldraw-linear-bridge
+ENV_FILE=/etc/tldraw-office.env
+
+saved() { [ -f "$ENV_FILE" ] && sed -n "s/^$1=//p" "$ENV_FILE" | tail -1 || true; }
+DOMAIN=${DOMAIN:-$(saved ORIGIN | sed 's#^https://##')}
+LINEAR_WORKSPACE=${LINEAR_WORKSPACE:-$(saved LINEAR_WORKSPACE)}
+LINEAR_CLIENT_ID=${LINEAR_CLIENT_ID:-$(saved LINEAR_CLIENT_ID)}
+LINEAR_CLIENT_SECRET=${LINEAR_CLIENT_SECRET:-$(saved LINEAR_CLIENT_SECRET)}
+LINEAR_WEBHOOK_SECRET=${LINEAR_WEBHOOK_SECRET:-$(saved LINEAR_WEBHOOK_SECRET)}
+BRIDGE_SECRET=$(saved BRIDGE_SECRET)
+ADMIN_EMAILS=${ADMIN_EMAILS:-}
+for v in DOMAIN LINEAR_WORKSPACE LINEAR_CLIENT_ID LINEAR_CLIENT_SECRET; do
+	[ -n "${!v}" ] || { echo "Missing $v. See the comment at the top of this script." >&2; exit 1; }
+done
+
+echo "== Packages: Node.js 22, Caddy"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq ca-certificates curl gnupg debian-keyring debian-archive-keyring apt-transport-https rsync >/dev/null
+if ! node --version 2>/dev/null | grep -q '^v22\.'; then
+	curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null
+	apt-get install -y -qq nodejs >/dev/null
+fi
+if ! command -v caddy >/dev/null; then
+	curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+	curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt > /etc/apt/sources.list.d/caddy-stable.list
+	apt-get update -qq && apt-get install -y -qq caddy >/dev/null
+fi
+node -e 'const [a,b]=process.versions.node.split(".").map(Number); if (a<22||(a===22&&b<13)) { console.error("Node 22.13+ required, have "+process.version); process.exit(1) }'
+
+echo "== Service user and folders"
+id tldraw >/dev/null 2>&1 || useradd --system --home-dir "$OFFICE_DATA" --shell /usr/sbin/nologin tldraw
+install -d -o tldraw -g tldraw -m 700 "$OFFICE_DATA" "$BRIDGE_DATA"
+
+echo "== Code"
+install -d "$APP"
+rsync -a --delete --exclude node_modules --exclude .git --exclude 'office-data*' --exclude bridge-data \
+	--exclude captures --exclude vendor --exclude .env "$SRC/" "$APP/"
+(cd "$APP" && npm ci --omit=dev --no-audit --no-fund --loglevel=error)
+(cd "$APP" && dev/fetch-office.sh)
+
+echo "== Settings ($ENV_FILE)"
+[ -n "$BRIDGE_SECRET" ] || BRIDGE_SECRET=$(node -e 'console.log(require("crypto").randomBytes(24).toString("hex"))')
+umask 077
+cat > "$ENV_FILE" <<EOF
+ORIGIN=https://$DOMAIN
+BRIDGE_SECRET=$BRIDGE_SECRET
+BRIDGE_URL=http://127.0.0.1:3334
+LINEAR_WORKSPACE=$LINEAR_WORKSPACE
+LINEAR_CLIENT_ID=$LINEAR_CLIENT_ID
+LINEAR_CLIENT_SECRET=$LINEAR_CLIENT_SECRET
+LINEAR_WEBHOOK_SECRET=$LINEAR_WEBHOOK_SECRET
+EOF
+chgrp tldraw "$ENV_FILE" && chmod 640 "$ENV_FILE"
+umask 022
+
+echo "== tldraw office data folder ($OFFICE_DATA)"
+if [ ! -f "$OFFICE_DATA/office-server.json" ] || [ -n "$ADMIN_EMAILS" ]; then
+	ADMIN_EMAILS="$ADMIN_EMAILS" node -e '
+		const fs = require("fs"), path = process.argv[1]
+		const config = fs.existsSync(path) ? JSON.parse(fs.readFileSync(path, "utf8")) : { name: "tldraw office" }
+		config.auth = { ...config.auth, policy: "./auth.mjs" }
+		const admins = (process.env.ADMIN_EMAILS || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean)
+		if (admins.length) config.auth.admins = admins.map((e) => "linear:" + e)
+		fs.writeFileSync(path, JSON.stringify(config, null, "\t") + "\n")
+	' "$OFFICE_DATA/office-server.json"
+fi
+cp "$APP/deploy/auth.mjs" "$OFFICE_DATA/auth.mjs"
+cp "$APP/src/bridge-hooks.mjs" "$APP/src/linear-signin.mjs" "$APP/src/linear-oauth.mjs" "$OFFICE_DATA/"
+chown -R tldraw:tldraw "$OFFICE_DATA" "$BRIDGE_DATA"
+
+echo "== HTTPS (Caddy)"
+cat > /etc/caddy/Caddyfile <<EOF
+$DOMAIN {
+	reverse_proxy 127.0.0.1:3333
+}
+EOF
+systemctl reload caddy 2>/dev/null || systemctl restart caddy
+
+echo "== Services"
+cp "$APP"/deploy/tldraw-office.service "$APP"/deploy/tldraw-linear-bridge.service "$APP"/deploy/tldraw-backup.service "$APP"/deploy/tldraw-backup.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --quiet tldraw-office tldraw-linear-bridge tldraw-backup.timer
+systemctl restart tldraw-office
+sleep 2
+systemctl restart tldraw-linear-bridge
+systemctl start tldraw-backup.timer
+
+echo "== Checks"
+for i in $(seq 1 30); do curl -fsS http://127.0.0.1:3333/healthz >/dev/null 2>&1 && break; sleep 1; done
+curl -fsS http://127.0.0.1:3333/healthz >/dev/null && echo "tldraw office: running" || { echo "tldraw office: NOT running. journalctl -u tldraw-office -n 50" >&2; exit 1; }
+systemctl is-active --quiet tldraw-linear-bridge && echo "bridge: running" || { echo "bridge: NOT running. journalctl -u tldraw-linear-bridge -n 50" >&2; exit 1; }
+if curl -fsS "https://$DOMAIN/healthz" >/dev/null 2>&1; then echo "https://$DOMAIN: reachable"; else echo "https://$DOMAIN: not reachable yet (DNS or certificate pending; Caddy retries automatically)"; fi
+echo
+echo "Done. Open https://$DOMAIN/linear"

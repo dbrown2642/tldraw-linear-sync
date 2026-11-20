@@ -13,15 +13,18 @@ const bridge = bridgeHooks({ provider: PROVIDER })
 
 const isLocal = (ip) => ip === '127.0.0.1' || ip === '::1' || ip.startsWith('::ffff:127.')
 const escape = (t) => t.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
-const page = (returnTo) => `<!doctype html><title>Dev sign in</title>
-<form method="post" style="max-width:320px;margin:15vh auto;font-family:system-ui">
-<h1>Dev sign in</h1><input type="hidden" name="returnTo" value="${escape(returnTo)}">
-<p style="color:#666">Sign in as yourself (use your work email so Linear can match you):</p>
-<p><input name="name" placeholder="Your name" style="width:100%;padding:8px"></p>
-<p><input name="email" type="email" placeholder="you@company.com" style="width:100%;padding:8px"></p>
-<p><button name="who" value="custom">Sign in</button></p>
-<p style="color:#666;margin-top:24px">Or a test person:</p>
-${PEOPLE.map((p) => `<p><button name="who" value="${p.userId}" formnovalidate>${escape(p.name)}</button></p>`).join('')}
+const page = (returnTo) => `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign in (development)</title>
+<style>:root{color-scheme:light dark}body{font:15px/1.5 system-ui,sans-serif;max-width:360px;margin:12vh auto;padding:0 16px}
+label{display:block;margin:8px 0}input{display:block;width:100%;padding:6px 8px;font:inherit;margin-top:2px}button{font:inherit;padding:6px 12px;margin:4px 0}</style>
+<h1 style="font-size:18px">Sign in (development)</h1>
+<p>This sign-in page is for local development only.</p>
+<form method="post"><input type="hidden" name="returnTo" value="${escape(returnTo)}">
+<label>Name <input name="name" autocomplete="name"></label>
+<label>Email <input name="email" type="email" autocomplete="email"></label>
+<button name="who" value="custom">Sign in</button>
+<p>Test users:</p>
+${PEOPLE.map((p) => `<button name="who" value="${p.userId}" formnovalidate>${escape(p.name)}</button>`).join(' ')}
 </form>`
 
 /** @type {import('./auth-adapter.d.ts').AuthAdapter} */

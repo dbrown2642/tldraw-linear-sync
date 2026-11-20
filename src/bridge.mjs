@@ -5,16 +5,18 @@
 // Jobs run on timers and never throw: failures are recorded and surface through health().
 import { boardLink } from './deep-link.mjs'
 import { boardCommentIdFor, boardThreadIdFor, linearIdFor } from './ids.mjs'
-import { Linear } from './linear.mjs'
+import { Linear, LinearError } from './linear.mjs'
+import { refreshTokens } from './linear-oauth.mjs'
 import { emailOf, isSignInId } from './office.mjs'
 import { fromMarkdown, toMarkdown, toPlainText } from './richtext.mjs'
 import { SyncClient } from './sync-client.mjs'
 
-// Linear allows 2,500 requests an hour per person, shared with everything else using their account.
-// Polling here costs ~180 (comments, every 20 s) + ~60 (links, every minute) + ~6 (people) an hour,
-// about 10% of that. Sends are paced too. In production a webhook replaces most of the polling.
+// Linear allows 2,500 requests an hour per person for API keys (shared with everything else using
+// that person's account) and 5,000 for an app. Polling costs ~180 (comments, every 20 s) + ~60
+// (links, every minute) + ~6 (people) an hour; with the webhook, comments are polled every 2 min.
 const EVERY = { boards: 5_000, linear: 20_000, links: 60_000, drain: 2_000, users: 10 * 60_000 }
 const MIN_MS_BETWEEN_POSTS = 1_000
+const POLL_WITH_WEBHOOK_MS = 2 * 60_000 // with the webhook, polling is only a safety net
 const GIVE_UP_AFTER_MS = 24 * 3600_000 // then a person decides (settings page → Retry)
 const LINKS_LOOKBACK_MS = 90 * 24 * 3600_000 // on first connect, pick up board links pasted in the last 90 days
 const LINEAR_OVERLAP_MS = 2 * 60_000 // re-read a little history each poll; ids dedupe it
@@ -48,11 +50,16 @@ export function boardIdsIn(text, origin) {
 export class Bridge {
 	/**
 	 * @param {{ store: ReturnType<typeof import('./store.mjs').openStore>, office: import('./office.mjs').Office,
-	 *   makeLinear?: (key: string) => Linear, makeClient?: (opts: any) => SyncClient, now?: () => number }} deps
+	 *   makeLinear?: (credential: import('./linear.mjs').Credential) => Linear, makeClient?: (opts: any) => SyncClient,
+	 *   now?: () => number, oauth?: ReturnType<typeof import('./linear-oauth.mjs').oauthConfig>, webhookSecret?: string | null }} deps
 	 */
-	constructor({ store, office, makeLinear = (key) => new Linear(key), makeClient = (opts) => new SyncClient(opts), now = Date.now }) {
+	constructor({ store, office, makeLinear = (c) => new Linear(c), makeClient = (opts) => new SyncClient(opts), now = Date.now, oauth = null, webhookSecret = null }) {
 		this.store = store
 		this.office = office
+		this.oauth = oauth
+		this.webhookSecret = webhookSecret
+		this.lastPollAt = 0
+		this.lastWebhookAt = 0
 		this.makeLinear = makeLinear
 		this.makeClient = makeClient
 		this.now = now
@@ -88,8 +95,8 @@ export class Bridge {
 		const info = await this.office.info()
 		this.origin = info.origin
 		this.self = await this.office.get('/_bridge/whoami')
-		const key = this.store.get('linear_api_key')
-		if (key) this.linear = this.makeLinear(key)
+		const credential = this.storedCredential()
+		if (credential) this.linear = this.makeLinear(credential)
 		const every = (name, fn) => {
 			const run = () => this.guard(name, fn)
 			this.timers.push(setInterval(run, EVERY[name]))
@@ -137,30 +144,62 @@ export class Bridge {
 
 	// ---------- connecting Linear ----------
 
-	/** Check a key and save it. Throws a person-readable error if it doesn't work. */
+	/** The saved Linear credential: app tokens ("Connect with Linear") or a personal API key. */
+	storedCredential() {
+		const tokens = this.store.getJson('linear_oauth')
+		if (tokens && this.oauth) return this.appCredential(tokens)
+		return this.store.get('linear_api_key')
+	}
+
+	appCredential(tokens) {
+		return {
+			tokens,
+			refresh: (refreshToken) => refreshTokens(this.oauth, refreshToken),
+			onRefresh: (next) => this.store.setJson('linear_oauth', next),
+		}
+	}
+
+	/** Connect with a personal API key. Throws a readable error if Linear refuses it. */
 	async connectLinear(apiKey, person) {
-		const linear = this.makeLinear(apiKey.trim())
+		await this.connect(apiKey.trim(), person, () => {
+			this.store.set('linear_api_key', apiKey.trim())
+			this.store.setJson('linear_oauth', null)
+		})
+	}
+
+	/** Connect with the app tokens from "Connect with Linear". */
+	async connectLinearApp(tokens, person) {
+		await this.connect(this.appCredential(tokens), person, () => {
+			this.store.setJson('linear_oauth', tokens)
+			this.store.set('linear_api_key', null)
+		})
+	}
+
+	async connect(credential, person, save) {
+		const linear = this.makeLinear(credential)
 		const viewer = await linear.viewer()
 		const teams = await linear.teams()
-		this.store.set('linear_api_key', apiKey.trim())
-		this.store.setJson('linear_account', { viewer, teams, connectedBy: person })
+		save()
+		this.store.setJson('linear_account', { kind: linear.isApp ? 'app' : 'key', viewer, teams, connectedBy: person })
 		// Linear comments made before connecting stay in Linear.
 		if (!this.store.get('linear_cursor')) this.store.set('linear_cursor', new Date(this.now()).toISOString())
 		this.linear = linear
 		this.jobs = {}
 		await this.refreshLinearUsers()
-		this.store.log('info', `${person.name} connected Linear (${viewer.organization.name}, posting as ${viewer.name})`)
+		const as = linear.isApp ? 'as an app' : `with ${viewer.name}'s API key`
+		this.store.log('info', `${person.name} connected Linear workspace ${viewer.organization.name} ${as}.`)
 		this.guard('boards', () => this.syncBoards())
 	}
 
 	disconnectLinear(person) {
 		this.store.set('linear_api_key', null)
+		this.store.setJson('linear_oauth', null)
 		this.store.setJson('linear_account', null)
 		this.linear = null
 		for (const c of this.clients.values()) c.close()
 		this.clients.clear()
 		this.boardDownSince.clear()
-		this.store.log('info', `${person.name} disconnected Linear`)
+		this.store.log('info', `${person.name} disconnected Linear.`)
 	}
 
 	async refreshLinearUsers() {
@@ -219,13 +258,13 @@ export class Bridge {
 		if (nameKey) {
 			issue = await this.linear?.issue(nameKey)
 			if (!issue) {
-				row.link_error = `${nameKey} isn't a ticket in Linear (or this key can't see it)`
+				row.link_error = `${nameKey} was not found in Linear, or the connection has no access to it`
 				if (known?.link_error !== row.link_error) this.store.log('warn', `"${b.name}": ${row.link_error}`)
 			}
 		} else if (pasted) {
 			issue = { id: pasted.issue_id, identifier: pasted.issue_key, title: pasted.issue_title, url: pasted.issue_url }
 		} else if (known?.issue_id) {
-			this.store.log('info', `"${b.name}" isn't linked to a ticket anymore. Its synced threads keep syncing; new ones won't.`)
+			this.store.log('info', `"${b.name}" is no longer linked to an issue. Threads already synced continue to sync; new threads are not synced.`)
 		}
 		if (issue) {
 			const same = known?.issue_id === issue.id
@@ -234,8 +273,8 @@ export class Bridge {
 				linked_at: same ? known.linked_at : this.now(), link_source: nameKey ? 'name' : 'link',
 			})
 			if (!same) {
-				const how = nameKey ? 'its name has the ticket ID' : 'its link was pasted into the ticket'
-				this.store.log('info', `"${b.name}" is now linked to ${issue.identifier} (${how}). Its open threads and new ones go to that ticket.`)
+				const how = nameKey ? 'issue identifier in the board name' : 'board link pasted in the issue'
+				this.store.log('info', `"${b.name}" linked to ${issue.identifier} (${how}).`)
 				// Already-open board: bring its existing threads over now.
 				setImmediate(() => this.rescan(b.boardId))
 			}
@@ -250,7 +289,7 @@ export class Bridge {
 			try {
 				await this.linear?.addBoardCard({ issueId: b.issue_id, url: `${this.origin}/f/${b.board_id}`, title: b.name })
 			} catch (e) {
-				this.store.log('warn', `Couldn't add the board card to ${b.issue_key}: ${e.message}`)
+				this.store.log('warn', `Adding the board link to ${b.issue_key} failed: ${e.message}`)
 			}
 			this.store.setCardIssue(b.board_id, b.issue_id) // cosmetic: one try per link
 		}
@@ -276,7 +315,7 @@ export class Bridge {
 			// Records in the connect message arrived before the client was registered.
 			this.onBoardRecords(boardId, client, { put: [...client.records.values()] }, 'connect')
 		} catch (e) {
-			this.store.log('warn', `Couldn't open board ${this.boardName(boardId)}: ${e.message}`)
+			this.store.log('warn', `Connecting to board ${this.boardName(boardId)} failed: ${e.message}`)
 		} finally {
 			this.connecting.delete(boardId)
 		}
@@ -295,7 +334,7 @@ export class Bridge {
 		try {
 			fn()
 		} catch (e) {
-			this.store.log('error', `handling a board change: ${e.stack ?? e.message}`)
+			this.store.log('error', `Processing a board change failed: ${e.stack ?? e.message}`)
 		}
 	}
 
@@ -362,10 +401,10 @@ export class Bridge {
 				if (people.size !== 1 || (source === 'connect' && devicesHere.size !== 1)) return
 				const [person] = people.values()
 				if (this.store.bindDevice(deviceId, person.id, person.name) === 'conflict') {
-					this.store.log('warn', `A device on ${this.boardName(boardId)} was used by more than one person. Its comments will show as "Someone".`)
+					this.store.log('warn', `A device on ${this.boardName(boardId)} was used by more than one person; comments from it are attributed to "Someone".`)
 				}
 			} catch (e) {
-				this.store.log('warn', `Couldn't check who joined ${this.boardName(boardId)}: ${e.message}`)
+				this.store.log('warn', `Identifying a device on ${this.boardName(boardId)} failed: ${e.message}`)
 			}
 		}, DEVICE_WINDOW_MS)
 	}
@@ -380,8 +419,11 @@ export class Bridge {
 			return { name: known ? `${agent[1]} (${owner.name}'s agent)` : `${agent[1]} (agent)`, email: null }
 		}
 		if (isSignInId(authorId)) {
-			const p = people.find((x) => x.id === authorId) ?? users.find((x) => x.id === authorId)
-			return { name: p?.name || emailOf(authorId) || 'Someone', email: emailOf(authorId) }
+			const find = (d) => d.people.find((x) => x.id === authorId) ?? d.users.find((x) => x.id === authorId)
+			// Someone who signed in for the first time moments ago isn't in the cached list yet.
+			const p = find({ people, users }) ?? find(await this.office.directory({ maxAgeMs: 0 }))
+			const email = emailOf(authorId)
+			return { name: p?.name || this.linearUserByEmail(email)?.name || email || 'Someone', email }
 		}
 		const device = this.store.device(authorId)
 		if (device) return { name: device.name, email: emailOf(device.person_id) }
@@ -405,10 +447,10 @@ export class Bridge {
 		} catch (e) {
 			const where = row.direction === 'to_linear' ? 'Linear' : 'the board'
 			if (this.now() - row.queued_at > GIVE_UP_AFTER_MS) {
-				this.store.log('error', `A comment couldn't reach ${where} for a day, so the bridge stopped trying. It's listed on the settings page with a Retry button. Last error: ${e.message}`)
+				this.store.log('error', `A comment could not be delivered to ${where} for 24 hours and was moved to Failed. Last error: ${e.message}`)
 				return this.store.markFailed(row.tldraw_id, e.message)
 			}
-			if (row.attempts === 0) this.store.log('warn', `A comment didn't reach ${where} yet (will keep retrying): ${e.message}`)
+			if (row.attempts === 0) this.store.log('warn', `Delivering a comment to ${where} failed; retrying: ${e.message}`)
 			this.store.markRetry(row.tldraw_id, e.message, row.attempts)
 		}
 	}
@@ -419,12 +461,12 @@ export class Bridge {
 	async sendToLinear(row) {
 		if (this.boardGone(row.board_id)) return this.store.markSkipped(row.tldraw_id, 'the board was deleted')
 		const client = this.clients.get(row.board_id)
-		if (!client?.isOpen) return this.store.noteWaiting(row.tldraw_id, 'waiting for the board connection')
+		if (!client?.isOpen) return this.store.noteWaiting(row.tldraw_id, 'board not connected')
 		const thread = this.store.thread(row.thread_id)
 		const comment = client.records.get(row.tldraw_id)
 		const payload = JSON.parse(row.payload)
 		if (!thread || !comment || comment.isDeleted) {
-			this.store.markSkipped(row.tldraw_id, 'deleted on the board before it reached Linear')
+			this.store.markSkipped(row.tldraw_id, 'deleted on the board before delivery')
 			if (payload.root && thread) this.store.promoteRoot(row.thread_id)
 			return
 		}
@@ -434,12 +476,12 @@ export class Bridge {
 			if (root?.direction === 'to_linear' && root.status === 'pending') return // the thread's first comment goes first
 			parentId = thread.root_linear_id
 		}
-		const body = await this.linearBody(comment, client.records.get(row.thread_id), row.board_id, payload.root)
+		const { body, createAsUser } = await this.linearBody(comment, client.records.get(row.thread_id), row.board_id, payload.root)
 		const wait = this.lastPostAt + MIN_MS_BETWEEN_POSTS - this.now()
 		if (wait > 0) await new Promise((r) => setTimeout(r, wait))
 		this.lastPostAt = this.now()
 		try {
-			await this.linear.createComment({ id: row.linear_id, issueId: thread.issue_id, body, parentId })
+			await this.linear.createComment({ id: row.linear_id, issueId: thread.issue_id, body, parentId, createAsUser })
 		} catch (e) {
 			// Maybe an earlier attempt worked and only the answer was lost. Ask, don't guess.
 			if (await this.linear.commentExists(row.linear_id)) return this.store.markDone(row.tldraw_id)
@@ -467,23 +509,24 @@ export class Bridge {
 			return user ? user.url : `@${mdText(attrs.label ?? 'someone')}`
 		}
 		const text = toMarkdown(comment.body, { mention }) || '_(empty comment)_'
-		// Comments are posted with the connected person's key, so Linear shows them as that person.
-		// Name the board author only when it's someone else.
+		// Connected as an app, Linear shows the author ("Alice (via tldraw)"). With an API key,
+		// comments appear as the key's owner, so the author is named in the text, unless it's them.
 		const poster = this.store.getJson('linear_account')?.viewer?.email?.toLowerCase()
-		const byPoster = Boolean(author.email && author.email === poster)
-		if (!root) return byPoster ? text : `**${mdText(author.name)}:** ${text}`
+		const named = !this.linear.isApp && !(author.email && author.email === poster)
+		const createAsUser = this.linear.isApp ? author.name : undefined
+		if (!root) return { body: named ? `**${mdText(author.name)}:** ${text}` : text, createAsUser }
 		const name = `**${mdText(author.name)}**`
 		const board = this.store.board(boardId)
 		const where = `[${mdText(board?.name ?? 'a board')}](${boardLink(this.origin, boardId, thread)})`
 		const old = this.now() - comment.createdAt > 3600_000
 		const when = old ? ` (${new Date(comment.createdAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })})` : ''
-		let body = `${byPoster ? 'On' : `${name} on`} ${where}${when}:\n\n${text}`
+		let body = `${named ? `${name} on` : 'On'} ${where}${when}:\n\n${text}`
 		// The board's owner follows threads that start on their board.
 		const owner = (await this.office.access(boardId)).access.find((a) => a.role === 'owner')
 		const ownerEmail = owner && isSignInId(owner.userId) ? emailOf(owner.userId) : null
 		const ownerUser = ownerEmail && ownerEmail !== author.email ? this.linearUserByEmail(ownerEmail) : null
 		if (ownerUser && !backfill && !text.includes(ownerUser.url)) body += `\n\ncc ${ownerUser.url}`
-		return body
+		return { body, createAsUser }
 	}
 
 	// ---------- board links pasted into Linear ----------
@@ -521,8 +564,8 @@ export class Bridge {
 		const key = `${boardId}|${place.source}`
 		if (!ok && !this.refusedLinks.has(key)) {
 			this.refusedLinks.add(key)
-			const who = place.by ?? 'someone (descriptions don’t say who)'
-			this.store.log('warn', `${place.issue.identifier} has a link to invite-only board ${this.boardName(boardId)}, added by ${who}, who doesn't have access to it. Not linked.`)
+			const who = place.by ?? 'an unknown person (Linear does not report who edits a description)'
+			this.store.log('warn', `Not linked: ${place.issue.identifier} contains a link to invite-only board ${this.boardName(boardId)}, added by ${who}, who has no access to it.`)
 		}
 		return ok
 	}
@@ -534,6 +577,8 @@ export class Bridge {
 		// Learn what's on the boards before taking comments from Linear, so that after losing its
 		// records (e.g. a restored backup) the bridge recognises its own posts and existing threads.
 		if (!this.boardsReadyAt && this.now() - this.startedAt < 2 * 60_000) return
+		if (this.webhookSecret && this.now() - this.lastPollAt < POLL_WITH_WEBHOOK_MS) return
+		this.lastPollAt = this.now()
 		const linkedIssues = this.store.boards().filter((b) => b.issue_id).map((b) => b.issue_id)
 		const issues = [...new Set([...linkedIssues, ...this.store.issuesWithThreads()])]
 		const cursor = this.store.get('linear_cursor') ?? new Date(this.now()).toISOString()
@@ -547,7 +592,24 @@ export class Bridge {
 		this.store.set('linear_cursor', newest)
 	}
 
-	/** Called by polling (and, in production, the webhook). Safe to call twice. */
+	/**
+	 * A verified webhook delivery from Linear (see web.mjs). New comments are fetched in full,
+	 * since the payload has no author email; polling catches anything a delivery misses.
+	 */
+	async onWebhook(payload) {
+		this.lastWebhookAt = this.now()
+		if (payload.type === 'OAuthApp' && payload.action === 'revoked') {
+			this.store.log('error', 'The Linear app was uninstalled from the workspace. Reconnect Linear.')
+			;(this.jobs.linear ??= {}).lastError = new LinearError('Linear app access was revoked', { status: 401 })
+			return
+		}
+		if (payload.type !== 'Comment' || payload.action !== 'create' || !this.linear) return
+		if (this.store.commentByLinear(payload.data?.id)) return // posted by the bridge
+		const c = await this.linear.comment(payload.data.id)
+		if (c) this.takeLinearComment(c)
+	}
+
+	/** Called by polling and by the webhook. Safe to call twice. */
 	takeLinearComment(c) {
 		if (this.store.commentByLinear(c.id)) return // ours, or already brought over
 		const created = Date.parse(c.createdAt)
@@ -577,7 +639,7 @@ export class Bridge {
 	async sendToBoard(row) {
 		if (this.boardGone(row.board_id)) return this.store.markSkipped(row.tldraw_id, 'the board was deleted')
 		const client = this.clients.get(row.board_id)
-		if (!client?.isOpen) return this.store.noteWaiting(row.tldraw_id, 'waiting for the board connection')
+		if (!client?.isOpen) return this.store.noteWaiting(row.tldraw_id, 'board not connected')
 		// Already on the board (sent before the bridge lost its records), possibly deleted there since:
 		// leave it as it is.
 		if (client.records.has(row.tldraw_id)) return this.store.markDone(row.tldraw_id)
@@ -667,29 +729,29 @@ export class Bridge {
 		const now = this.now()
 		const problems = []
 		const add = (message, publicMessage = message) => problems.push({ message, public: publicMessage })
-		if (!this.linear) add('Linear isn’t connected, so nothing syncs.')
+		if (!this.linear) add('Linear is not connected.')
 		else {
 			const linearJob = this.jobs.linear
-			if (linearJob?.lastError?.isAuth) add('Linear rejected the key (revoked or expired). Reconnect below.', 'Linear rejected the key.')
+			if (linearJob?.lastError?.isAuth) add('Linear rejected the credentials (revoked or expired). Reconnect Linear.', 'Linear rejected the credentials.')
 			const stale = (name) => {
 				const job = this.jobs[name]
 				const since = job?.lastOk ?? this.startedAt
 				return now - since > JOB_STALE_MS ? job : null
 			}
-			for (const [name, what] of [['linear', 'check Linear for new comments'], ['links', 'check Linear for pasted board links'], ['boards', 'reach tldraw office']]) {
+			for (const [name, what] of [['linear', 'Checking Linear for new comments'], ['links', 'Checking Linear for pasted board links'], ['boards', 'Reaching tldraw office']]) {
 				const job = stale(name)
-				if (job) add(`Can’t ${what} since ${ago(job.lastOk ?? this.startedAt, now)}${job.lastError ? `: ${job.lastError.message}` : ''}.`, `Can't ${what}.`)
+				if (job) add(`${what} has failed for ${ago(job.lastOk ?? this.startedAt, now)}${job.lastError ? `: ${job.lastError.message}` : ''}.`, `${what} is failing.`)
 			}
 			const drainBusy = this.jobs.drain?.busySince
-			if (drainBusy && now - drainBusy > JOB_STALE_MS) add(`Sending has been stuck for ${ago(drainBusy, now)}.`, 'Sending is stuck.')
+			if (drainBusy && now - drainBusy > JOB_STALE_MS) add(`Sending has not completed for ${ago(drainBusy, now)}.`, 'Sending is stuck.')
 			const down = [...this.boardDownSince].filter(([, since]) => now - since > BOARD_DOWN_MS)
 			if (down.length) {
-				add(`Can’t connect to ${down.length === 1 ? `board ${this.boardName(down[0][0])}` : `${down.length} linked boards`} since ${ago(Math.min(...down.map(([, s]) => s)), now)}.`, `Can't connect to ${down.length} board(s).`)
+				add(`Not connected to ${down.length === 1 ? `board ${this.boardName(down[0][0])}` : `${down.length} linked boards`} for ${ago(Math.min(...down.map(([, s]) => s)), now)}.`, `Not connected to ${down.length} board(s).`)
 			}
 			const failedToday = this.store.failed().filter((r) => now - (r.done_at ?? 0) < 24 * 3600_000).length
-			if (failedToday) add(`${failedToday} comment(s) couldn’t sync after a day of retrying. See “Couldn’t sync” below.`, 'Some comments could not be synced.')
+			if (failedToday) add(`${failedToday} comment(s) moved to Failed in the last 24 hours.`, 'Comments failed to sync.')
 			const oldest = this.store.oldestWaitingSince()
-			if (oldest && now - oldest > WAITING_TOO_LONG_MS) add(`A comment has been waiting to sync for ${ago(oldest, now)}. See “Waiting” below.`, 'Comments are waiting too long to sync.')
+			if (oldest && now - oldest > WAITING_TOO_LONG_MS) add(`The oldest waiting comment has waited ${ago(oldest, now)}.`, 'Comments have been waiting more than 10 minutes.')
 		}
 		return {
 			ok: problems.length === 0,
@@ -701,7 +763,8 @@ export class Bridge {
 	}
 
 	status() {
-		const boards = this.store.boards().map((b) => ({
+		// Boards deleted in tldraw office keep their records (for their synced threads) but aren't listed.
+		const boards = this.store.boards().filter((b) => !this.boardGone(b.board_id)).map((b) => ({
 			...b,
 			threads: this.store.threadCount(b.board_id),
 			live: Boolean(this.clients.get(b.board_id)?.isOpen),

@@ -1,27 +1,25 @@
-# systemd unit for the bridge. Install:
-#   sudo cp deploy/tldraw-linear-bridge.service /etc/systemd/system/
-#   sudo systemctl daemon-reload && sudo systemctl enable --now tldraw-linear-bridge
-# The bridge exits on purpose after anything unexpected (or a stuck job); systemd starts it again
-# and it resumes from its outbox.
+# tldraw office <-> Linear bridge. Installed by deploy/setup.sh.
+# On an unexpected error or a stuck job the bridge exits on purpose; systemd starts it again and
+# it resumes from its outbox.
 [Unit]
-Description=tldraw office <-> Linear comment bridge
-After=network-online.target office-server.service
+Description=tldraw office <-> Linear bridge
+After=network-online.target tldraw-office.service
 Wants=network-online.target
-# Never stop restarting after a burst of failures; health alerts say when something's wrong.
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 User=tldraw
 WorkingDirectory=/opt/tldraw-linear-bridge
-EnvironmentFile=/opt/tldraw-linear-bridge/.env
+EnvironmentFile=/etc/tldraw-office.env
+Environment=BRIDGE_DB=/var/lib/tldraw-linear-bridge/bridge.sqlite OFFICE_URL=http://127.0.0.1:3333 BRIDGE_PORT=3334
 ExecStart=/usr/bin/node --no-warnings src/main.mjs
 Restart=always
 RestartSec=2
 UMask=0077
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/opt/tldraw-linear-bridge/bridge-data
+ReadWritePaths=/var/lib/tldraw-linear-bridge
 PrivateTmp=true
 
 [Install]

@@ -1,0 +1,6 @@
+[Unit]
+Description=Back up tldraw office and the Linear bridge
+
+[Service]
+Type=oneshot
+ExecStart=/opt/tldraw-linear-bridge/deploy/backup.sh

@@ -365,7 +365,7 @@ describe('health', () => {
 		})
 		const h = t.bridge.health()
 		assert.equal(h.ok, false)
-		assert.match(h.problems.map((p) => p.message).join(), /check Linear for new comments.*ECONNREFUSED/)
+		assert.match(h.problems.map((p) => p.message).join(), /Checking Linear for new comments has failed.*ECONNREFUSED/)
 	})
 
 	it('reports a comment waiting more than 10 minutes', async () => {
@@ -373,7 +373,7 @@ describe('health', () => {
 		for (const job of ['linear', 'links', 'boards']) await t.bridge.guard(job, async () => {})
 		t.store.addComment({ tldraw_id: 'comment:x', linear_id: 'L', thread_id: 't', board_id: BOARD, direction: 'to_linear', payload: {}, created_at: 1 })
 		t.store.db.prepare('UPDATE comments SET queued_at = ?').run(Date.now() - 11 * 60_000)
-		assert.match(t.bridge.health().problems.map((p) => p.message).join(), /waiting to sync/)
+		assert.match(t.bridge.health().problems.map((p) => p.message).join(), /oldest waiting comment has waited/)
 	})
 
 	it('keeps public messages free of names', async () => {

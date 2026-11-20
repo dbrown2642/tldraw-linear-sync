@@ -39,6 +39,56 @@ jobs:
         if: always()
         with: { name: screenshots, path: captures/shots/e2e-*.png, if-no-files-found: ignore }
 
+  e2e-production-path:
+    # Sign in with Linear, Connect Linear (app), webhooks, token refresh: against the fake Linear.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22.18.0', cache: npm }
+      - run: npm ci
+      - run: |
+          dev/fetch-office.sh
+          npx playwright install --with-deps chromium
+          MOCK_OAUTH=1 dev/up.sh > up.log 2>&1 &
+          for i in $(seq 1 30); do curl -fs localhost:3333/healthz && break; sleep 1; done
+          sleep 3
+          set -a; . ./.env; set +a
+          node --no-warnings dev/e2e-oauth.mjs | tee e2e.log
+          ! grep -q '^FAIL' e2e.log
+      - if: failure()
+        run: cat up.log office-data-oauth.log || true
+
+  deploy-script:
+    # Run deploy/setup.sh for real on a fresh Ubuntu 24.04 machine, twice (re-runs must be safe).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck
+        run: shellcheck -S warning deploy/setup.sh deploy/backup.sh dev/fetch-office.sh dev/up.sh dev/serve.sh
+      - name: Install
+        run: sudo DOMAIN=localhost LINEAR_WORKSPACE=ci LINEAR_CLIENT_ID=ci LINEAR_CLIENT_SECRET=ci LINEAR_WEBHOOK_SECRET=ci ADMIN_EMAILS=admin@example.test deploy/setup.sh
+      - name: Re-run (upgrade path)
+        run: sudo deploy/setup.sh
+      - name: Services, HTTPS proxy, sign-in redirect, health endpoint
+        run: |
+          systemctl is-active tldraw-office tldraw-linear-bridge caddy
+          systemctl list-timers tldraw-backup.timer | grep -q tldraw-backup
+          curl -fsSk https://localhost/healthz
+          test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost/linear/health)" = 503   # not connected yet
+          curl -sk -o /dev/null -w '%{redirect_url}\n' https://localhost/login | grep -q '^https://linear.app/oauth/authorize'
+          sudo test "$(sudo stat -c %a /etc/tldraw-office.env)" = 640
+          sudo grep -q '"linear:admin@example.test"' /var/lib/tldraw-office/office-server.json
+      - name: Backup
+        run: |
+          sudo /opt/tldraw-linear-bridge/deploy/backup.sh
+          sudo ls /var/backups/tldraw/ | grep -q 'tldraw-.*\.tgz'
+          systemctl is-active tldraw-office tldraw-linear-bridge
+      - if: failure()
+        run: sudo journalctl -u tldraw-office -u tldraw-linear-bridge -u caddy -n 100 --no-pager
+
   tldraw-release:
     # Not a failure of ours, but someone should know: a newer tldraw office is out, and the
     # upgrade checklist (docs/runbook.md) should be run before the server takes it.

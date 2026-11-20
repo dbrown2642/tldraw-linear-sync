@@ -40,10 +40,10 @@ await alice.goto(`${ORIGIN}/linear`)
 await alice.screenshot({ path: `${shots}-01-connect.png`, fullPage: true })
 await alice.fill('input[name=apiKey]', 'wrong-key')
 await alice.click('button:has-text("Connect")')
-check(await alice.isVisible("text=Linear didn't accept that key"), 'a bad key shows a clear error')
+check(await alice.isVisible('text=Linear rejected the key'), 'a bad key shows a clear error')
 await alice.fill('input[name=apiKey]', 'lin_api_mock')
 await alice.click('button:has-text("Connect")')
-check(await alice.isVisible('text=Connected to Acme (mock)'), 'connecting with a good key works')
+check(await alice.isVisible('dd:has-text("Acme (mock)")'), 'connecting with a good key works')
 
 // 2. Make a board and link it by name.
 const board = await alice.evaluate(async () =>

@@ -86,8 +86,10 @@ export function bridgeHooks({
 		const admin = person ? isAdmin(person.id) : { any: false, me: false }
 		const headers = new Headers({ 'x-bridge-secret': secret ?? '' })
 		if (person) headers.set('x-office-person', JSON.stringify({ ...person, admin: admin.me, adminsExist: admin.any }))
-		const type = request.headers.get('content-type')
-		if (type) headers.set('content-type', type)
+		for (const h of ['content-type', 'linear-signature', 'linear-timestamp', 'linear-delivery', 'linear-event']) {
+			const v = request.headers.get(h)
+			if (v) headers.set(h, v)
+		}
 		try {
 			const res = await fetch(bridgeUrl + path + (qs ? `?${qs}` : ''), {
 				method: request.method,
@@ -100,10 +102,10 @@ export function bridgeHooks({
 			for (const h of ['content-length', 'transfer-encoding', 'connection', 'keep-alive']) out.delete(h)
 			return new Response(res.body, { status: res.status, headers: out })
 		} catch {
-			return new Response(
-				'<!doctype html><title>Linear</title><p style="font-family:system-ui;margin:15vh auto;max-width:420px">The Linear bridge isn\'t running. Ask whoever runs this server to start it.</p>',
-				{ status: 503, headers: { 'content-type': 'text/html; charset=utf-8' } }
-			)
+			return new Response('Linear sync is unavailable: the bridge process is not running.', {
+				status: 503,
+				headers: { 'content-type': 'text/plain; charset=utf-8' },
+			})
 		}
 	}
 
@@ -131,11 +133,13 @@ export function bridgeHooks({
 				const since = Number(url.searchParams.get('since') ?? 0)
 				return Response.json(connections.filter((c) => (!board || c.boardId === board) && c.at >= since))
 			}
+			// Public, for Linear: webhook deliveries. The bridge checks their signature.
+			if (url.pathname === '/linear/webhook' && request.method === 'POST') return proxyToBridge(request, url, null, '/webhook')
 			// Public, for an uptime monitor: is syncing healthy? No names or details.
 			if (url.pathname === '/linear/health') {
 				const res = await proxyToBridge(request, url, null, '/health')
-				return res.status === 503 && res.headers.get('content-type')?.includes('text/html')
-					? Response.json({ ok: false, problems: ['The Linear bridge isn’t running.'] }, { status: 503 })
+				return res.status === 503 && res.headers.get('content-type')?.startsWith('text/plain')
+					? Response.json({ ok: false, problems: ['The bridge process is not running.'] }, { status: 503 })
 					: res
 			}
 			if (url.pathname === '/linear' || url.pathname.startsWith('/linear/')) {
@@ -143,7 +147,7 @@ export function bridgeHooks({
 				if (!person) return Response.redirect(`${url.origin}${signInPath}?returnTo=${encodeURIComponent(url.pathname)}`, 302)
 				// Changes must come from the settings page itself, not from another site's form.
 				if (!['GET', 'HEAD'].includes(request.method) && request.headers.get('origin') !== url.origin) {
-					return new Response('This change has to be made from the Linear settings page.', { status: 403 })
+					return new Response('Forbidden: cross-origin request.', { status: 403 })
 				}
 				return proxyToBridge(request, url, person)
 			}

@@ -20,10 +20,23 @@ export class LinearError extends Error {
 	}
 }
 
+/**
+ * A credential: a personal API key (string), or app tokens from "Connect with Linear", which
+ * expire after 24 hours. `refresh(tokens)` must return a new pair; `onRefresh(tokens)` must save
+ * it before the old refresh token is used again (Linear rotates refresh tokens).
+ * @typedef {string | { tokens: import('./linear-oauth.mjs').Tokens,
+ *   refresh: (refreshToken: string) => Promise<import('./linear-oauth.mjs').Tokens>,
+ *   onRefresh: (tokens: import('./linear-oauth.mjs').Tokens) => void }} Credential
+ */
+
 export class Linear {
-	/** @param {string} apiKey @param {{ url?: string }} [options] */
-	constructor(apiKey, { url = process.env.LINEAR_API_URL ?? DEFAULT_URL } = {}) {
-		this.apiKey = apiKey
+	/** @param {Credential} credential @param {{ url?: string }} [options] */
+	constructor(credential, { url = process.env.LINEAR_API_URL ?? DEFAULT_URL } = {}) {
+		this.credential = credential
+		/** True when connected as an app: comments can carry the board author's name. */
+		this.isApp = typeof credential !== 'string'
+		/** @type {Promise<void> | null} */
+		this.refreshing = null
 		this.url = url
 		/** Linear's quota as of the last answer: { limit, remaining, reset (epoch ms) } */
 		this.rate = { limit: 0, remaining: 0, reset: 0 }
@@ -37,7 +50,25 @@ export class Linear {
 	}
 
 	/** @returns {Promise<any>} */
-	async gql(operationName, query, variables = {}) {
+	/** The Authorization header value, refreshing app tokens shortly before they expire. */
+	async authorization({ force = false } = {}) {
+		const c = this.credential
+		if (typeof c === 'string') return c
+		if (force || c.tokens.expiresAt - Date.now() < 5 * 60_000) {
+			// One refresh at a time: Linear rotates the refresh token, so two parallel refreshes
+			// would leave one of them holding a dead token.
+			this.refreshing ??= (async () => {
+				if (!c.tokens.refreshToken) throw new LinearError('The Linear connection expired. Connect again.', { status: 401 })
+				const next = await c.refresh(c.tokens.refreshToken)
+				c.onRefresh(next)
+				c.tokens = next
+			})().finally(() => (this.refreshing = null))
+			await this.refreshing
+		}
+		return `Bearer ${c.tokens.accessToken}`
+	}
+
+	async gql(operationName, query, variables = {}, { retried = false } = {}) {
 		if (Date.now() < this.pausedUntil) {
 			throw new LinearError(`Linear asked the bridge to slow down; resuming at ${new Date(this.pausedUntil).toISOString()}`, { code: 'RATELIMITED' })
 		}
@@ -45,12 +76,17 @@ export class Linear {
 		try {
 			res = await fetch(this.url, {
 				method: 'POST',
-				headers: { 'content-type': 'application/json', authorization: this.apiKey },
+				headers: { 'content-type': 'application/json', authorization: await this.authorization() },
 				body: JSON.stringify({ operationName, query, variables }),
 				signal: AbortSignal.timeout(TIMEOUT_MS),
 			})
 		} catch (e) {
 			throw new LinearError(`Can't reach Linear (${e.message})`, { code: 'network' })
+		}
+		// An app token can be revoked or expire early: refresh once and try again.
+		if (res.status === 401 && this.isApp && !retried) {
+			await this.authorization({ force: true })
+			return this.gql(operationName, query, variables, { retried: true })
 		}
 		const header = (name) => Number(res.headers.get(name) ?? NaN)
 		if (Number.isFinite(header('x-ratelimit-requests-limit'))) {
@@ -134,8 +170,11 @@ export class Linear {
 		return nodes.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
 	}
 
-	/** Create a comment with a client-chosen id, so a retry can't post it twice. */
-	async createComment({ id, issueId, body, parentId }) {
+	/**
+	 * Create a comment with a client-chosen id, so a retry can't post it twice. Connected as an
+	 * app, `createAsUser` shows it as "<createAsUser> (via <app>)".
+	 */
+	async createComment({ id, issueId, body, parentId, createAsUser }) {
 		const d = await this.gql(
 			'CommentCreate',
 			`mutation CommentCreate($input: CommentCreateInput!) {
@@ -143,9 +182,23 @@ export class Linear {
 			}`,
 			// doNotSubscribeToIssue: the comment is posted with the connecting person's key, and they
 			// shouldn't end up following every ticket the bridge writes on.
-			{ input: { id, issueId, body, doNotSubscribeToIssue: true, ...(parentId && { parentId }) } }
+			{ input: { id, issueId, body, doNotSubscribeToIssue: true, ...(parentId && { parentId }), ...(this.isApp && createAsUser && { createAsUser }) } }
 		)
 		return d.commentCreate.comment
+	}
+
+	/** One comment, with the fields the bridge uses; null if it doesn't exist. */
+	async comment(id) {
+		const d = await this.gql(
+			'CommentById',
+			`query CommentById($id: ID!) {
+				comments(first: 1, filter: { id: { eq: $id } }) {
+					nodes { id body createdAt parent { id } issue { id } user { id name email } }
+				}
+			}`,
+			{ id }
+		)
+		return d.comments.nodes[0] ?? null
 	}
 
 	/** Whether a comment with this id exists, e.g. because an earlier attempt to create it worked. */
