@@ -1,5 +1,6 @@
 // A fake Linear GraphQL API for tests. Speaks only the operations src/linear.mjs sends.
-// Extra endpoints: GET /_mock/comments, POST /_mock/comment {issue, body, parentId?, userEmail}.
+// Extra endpoints: GET /_mock/comments, POST /_mock/comment {issue, body, parentId?, userEmail},
+// POST /_mock/describe {issue, description}.
 import { createServer } from 'node:http'
 import { randomUUID } from 'node:crypto'
 
@@ -13,6 +14,7 @@ const viewer = users[0]
 const teams = [{ id: 't-eng', key: 'ENG', name: 'Engineering' }]
 const issues = [1, 2, 3].map((n) => ({ id: `i-eng-${n}`, identifier: `ENG-${n}`, title: `Mock ticket ${n}`, url: `https://linear.app/acme/issue/ENG-${n}` }))
 const comments = []
+const attachments = [] // { issueId, url, title, subtitle, createdAt }
 const calls = []
 
 const handlers = {
@@ -30,6 +32,20 @@ const handlers = {
 			pageInfo: { hasNextPage: false, endCursor: null },
 		},
 	}),
+	BoardLinks: ({ prefix, since }) => {
+		const issueOf = (id) => issues.find((i) => i.id === id)
+		return {
+			attachments: { nodes: attachments.filter((a) => a.url.startsWith(prefix) && a.createdAt > since).map((a) => ({ ...a, issue: issueOf(a.issueId) })) },
+			issues: { nodes: issues.filter((i) => i.description?.includes(prefix) && i.updatedAt > since) },
+			comments: { nodes: comments.filter((c) => c.body.includes(prefix) && c.createdAt > since).map((c) => ({ ...c, issue: issueOf(c.issue.id) })) },
+		}
+	},
+	AttachmentCreate: ({ input }) => {
+		const existing = attachments.find((a) => a.issueId === input.issueId && a.url === input.url)
+		if (existing) Object.assign(existing, input)
+		else attachments.push({ ...input, createdAt: new Date().toISOString() })
+		return { attachmentCreate: { success: true } }
+	},
 	CommentCreate: ({ input }) => {
 		if (comments.some((c) => c.id === input.id)) throw new Error('Comment with this id already exists')
 		if (input.parentId && !comments.some((c) => c.id === input.parentId)) throw new Error('Parent comment not found')
@@ -48,7 +64,13 @@ const server = createServer((req, res) => {
 	req.on('data', (d) => (s += d))
 	req.on('end', () => {
 		const json = (status, body) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)) }
-		if (req.url === '/_mock/comments') return json(200, { comments, calls })
+		if (req.url === '/_mock/comments') return json(200, { comments, calls, attachments })
+		if (req.url === '/_mock/describe') {
+			const b = JSON.parse(s)
+			const issue = issues.find((i) => i.identifier === b.issue)
+			Object.assign(issue, { description: b.description, updatedAt: new Date().toISOString() })
+			return json(200, issue)
+		}
 		if (req.url === '/_mock/comment') {
 			const b = JSON.parse(s)
 			const issue = issues.find((i) => i.identifier === b.issue)

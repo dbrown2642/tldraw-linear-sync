@@ -95,6 +95,34 @@ check(await carol.isVisible('text=Top-level note from someone'), 'top-level Line
 await sleep(12_000)
 const all = (await mock()).comments
 check(all.length === 4, `Linear has exactly 4 comments (has ${all.length})`)
+
+// 7. Link a board the way people would: paste its link into a ticket.
+const other = await alice.evaluate(async () =>
+	(await (await fetch('/api/boards', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Design review' }) })).json())
+)
+const otherId = other.boardId ?? other.id
+await fetch(`${MOCK}/_mock/describe`, { method: 'POST', body: JSON.stringify({ issue: 'ENG-2', description: `Sketches: ${ORIGIN}/f/${otherId}` }) })
+const linkedByPaste = await until(async () => {
+	await alice.goto(`${ORIGIN}/linear`)
+	return alice.isVisible('td >> text=ENG-2')
+}, 30_000)
+check(linkedByPaste, 'pasting the board link into ENG-2 links "Design review" to it')
+const card = await until(async () => (await mock()).attachments.find((a) => a.url === `${ORIGIN}/f/${otherId}` && a.issueId === 'i-eng-2'))
+check(card?.title === 'Design review', 'ENG-2 got a link card for the board')
+const { SyncClient, randomId } = await import('../src/sync-client.mjs')
+const headers = { 'x-bridge-secret': process.env.BRIDGE_SECRET }
+const schema = (await (await fetch(`${ORIGIN}/api/boards/${otherId}`, { headers })).json()).schema.serialized
+const sc = new SyncClient({ origin: ORIGIN, boardId: otherId, schema, headers }); await sc.connect()
+const pageId = sc.byType('page')[0].id, tid = `comment-thread:${randomId()}`
+const doc = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Comment on a board linked by pasting' }] }] }
+await sc.put([
+	{ id: tid, typeName: 'comment-thread', pageId, anchor: { type: 'point', x: 10, y: 10 }, createdBy: 'dev:carol@example.test', createdAt: Date.now(), resolved: null, isDeleted: false, meta: {} },
+	{ id: `comment:${randomId()}`, typeName: 'comment', threadId: tid, pageId, authorId: 'dev:carol@example.test', createdAt: Date.now(), editedAt: null, body: doc, isDeleted: false, meta: {} },
+])
+sc.close()
+const pasted = await until(async () => (await mock()).comments.find((c) => c.body.includes('linked by pasting')))
+check(pasted?.issue.id === 'i-eng-2', 'a comment on that board lands on ENG-2')
+
 await alice.goto(`${ORIGIN}/linear`); await sleep(500)
 await alice.screenshot({ path: `${shots}-05-settings.png`, fullPage: true })
 console.log(JSON.stringify({ boardId, rootId: root?.id }))

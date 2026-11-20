@@ -10,6 +10,12 @@ CREATE TABLE IF NOT EXISTS boards (
 	board_id TEXT PRIMARY KEY, name TEXT, issue_key TEXT, issue_id TEXT, issue_title TEXT, issue_url TEXT,
 	link_error TEXT, linked_at INTEGER, server_clock INTEGER NOT NULL DEFAULT -1, seen_at INTEGER, active_at INTEGER
 );
+-- Board links pasted into Linear tickets. The newest one decides a board's ticket
+-- (unless the board's name has a ticket ID, which wins).
+CREATE TABLE IF NOT EXISTS board_refs (
+	board_id TEXT NOT NULL, issue_id TEXT NOT NULL, issue_key TEXT, issue_title TEXT, issue_url TEXT, at TEXT NOT NULL,
+	PRIMARY KEY (board_id, issue_id)
+);
 -- Each synced thread stays with the issue it was first synced to.
 CREATE TABLE IF NOT EXISTS threads (
 	thread_id TEXT PRIMARY KEY, board_id TEXT NOT NULL, issue_id TEXT NOT NULL,
@@ -37,6 +43,11 @@ export function openStore(path) {
 	} catch {}
 	db.exec('PRAGMA journal_mode = WAL')
 	db.exec(SCHEMA)
+	for (const col of ['link_source TEXT', 'card_issue_id TEXT']) {
+		try {
+			db.exec(`ALTER TABLE boards ADD COLUMN ${col}`)
+		} catch {} // already there
+	}
 	const q = (sql) => db.prepare(sql)
 
 	const store = {
@@ -57,6 +68,13 @@ export function openStore(path) {
 				ON CONFLICT (board_id) DO UPDATE SET name = excluded.name, issue_key = excluded.issue_key, issue_id = excluded.issue_id,
 					issue_title = excluded.issue_title, issue_url = excluded.issue_url, link_error = excluded.link_error,
 					linked_at = excluded.linked_at, seen_at = excluded.seen_at, active_at = excluded.active_at`).run(withNulls(b, ['board_id', 'name', 'issue_key', 'issue_id', 'issue_title', 'issue_url', 'link_error', 'linked_at', 'seen_at', 'active_at'])),
+		setLinkSource: (id, source) => q('UPDATE boards SET link_source = ? WHERE board_id = ?').run(source, id),
+		setCardIssue: (id, issueId) => q('UPDATE boards SET card_issue_id = ? WHERE board_id = ?').run(issueId, id),
+		addRef: (r) =>
+			q(`INSERT INTO board_refs (board_id, issue_id, issue_key, issue_title, issue_url, at) VALUES (?, ?, ?, ?, ?, ?)
+				ON CONFLICT (board_id, issue_id) DO UPDATE SET at = max(at, excluded.at), issue_key = excluded.issue_key,
+					issue_title = excluded.issue_title, issue_url = excluded.issue_url`).run(r.board_id, r.issue_id, r.issue_key, r.issue_title, r.issue_url, r.at),
+		latestRef: (boardId) => q('SELECT * FROM board_refs WHERE board_id = ? ORDER BY at DESC LIMIT 1').get(boardId) ?? null,
 		setServerClock: (id, clock) => q('UPDATE boards SET server_clock = ? WHERE board_id = ?').run(clock, id),
 		forgetBoard: (id) => q('DELETE FROM boards WHERE board_id = ?').run(id),
 

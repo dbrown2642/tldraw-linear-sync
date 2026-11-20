@@ -110,5 +110,47 @@ export class Linear {
 	}
 }
 
+/** Subtitle on the link cards the bridge adds, so it can tell its own cards from people's links. */
+export const CARD_SUBTITLE = 'tldraw board · comments sync both ways'
+
+Object.assign(Linear.prototype, {
+	/**
+	 * Places on tickets where someone pasted a link starting with `prefix` (a board URL prefix):
+	 * link attachments, descriptions and comments. Returns [{ text, at, issue, commentId? }].
+	 */
+	async linksTo(prefix, since) {
+		const issueFields = 'id identifier title url'
+		const d = await this.gql(
+			'BoardLinks',
+			`query BoardLinks($prefix: String!, $since: DateTimeOrDuration!) {
+				attachments(first: 100, filter: { url: { startsWith: $prefix }, createdAt: { gt: $since } }) {
+					nodes { url subtitle createdAt issue { ${issueFields} } }
+				}
+				issues(first: 100, filter: { description: { contains: $prefix }, updatedAt: { gt: $since } }) {
+					nodes { ${issueFields} description updatedAt }
+				}
+				comments(first: 100, filter: { body: { contains: $prefix }, createdAt: { gt: $since } }) {
+					nodes { id body createdAt issue { ${issueFields} } }
+				}
+			}`,
+			{ prefix, since }
+		)
+		return [
+			...d.attachments.nodes.filter((a) => a.subtitle !== CARD_SUBTITLE).map((a) => ({ text: a.url, at: a.createdAt, issue: a.issue })),
+			...d.issues.nodes.map((i) => ({ text: i.description ?? '', at: i.updatedAt, issue: i })),
+			...d.comments.nodes.filter((c) => c.issue).map((c) => ({ text: c.body, at: c.createdAt, issue: c.issue, commentId: c.id })),
+		]
+	},
+
+	/** Show the board as a link card on the ticket. Safe to repeat: same URL updates the card. */
+	async addBoardCard({ issueId, url, title }) {
+		await this.gql(
+			'AttachmentCreate',
+			`mutation AttachmentCreate($input: AttachmentCreateInput!) { attachmentCreate(input: $input) { success } }`,
+			{ input: { issueId, url, title, subtitle: CARD_SUBTITLE } }
+		)
+	},
+})
+
 /** True if Linear rejected a create because the id is already taken (i.e. an earlier try worked). */
 export const isDuplicateId = (e) => /already exists|duplicate|unique constraint/i.test(e?.message ?? '')

@@ -148,8 +148,8 @@ function page(st, person, notice, error) {
 
 			<section class="card">
 				<h2>How to link a board</h2>
-				<p>Put a ticket ID in the board’s name, like <code>${esc(example)} Ingestion flow</code>. From then on, every new comment thread on that board goes to that ticket, and replies sync both ways.</p>
-				<p class="muted">Rename the board to a different ID and new threads go to the new ticket; threads already synced stay where they are. Boards without an ID don’t sync. Teams: ${keys.map((k) => `<code>${esc(k)}</code>`).join(' ') || 'none found'}.</p>
+				<p><b>Paste the board’s link into the Linear ticket</b>: in the description, a comment, or the ticket’s links. To get the link, open the board and click <b>Share → Copy link</b>. Within a few seconds the ticket shows a card for the board, and from then on every new comment thread on the board goes to that ticket. Replies sync both ways.</p>
+				<p class="muted">Paste the link into a different ticket later and new threads go there instead; threads already synced stay where they are. Boards that aren’t linked don’t sync. Shortcut: a ticket ID in the board’s name (like <code>${esc(example)} Ingestion flow</code>) also links it, and wins over pasted links.</p>
 			</section>
 
 			<section class="card">
@@ -165,7 +165,7 @@ function page(st, person, notice, error) {
 									</tr>`
 								)
 								.join('')}</tbody></table>`
-						: `<p class="muted">No boards have a ticket ID in their name yet.</p>`
+						: `<p class="muted">No boards are linked yet. Paste a board’s link into a Linear ticket to link it.</p>`
 				}
 				${broken.length ? `<h3>Couldn’t link</h3><ul>${broken.map((b) => `<li><a href="${esc(st.origin)}/f/${esc(b.board_id)}">${esc(b.name)}</a>: ${esc(b.link_error)}</li>`).join('')}</ul>` : ''}
 			</section>

@@ -9,6 +9,8 @@ import { SyncClient, randomId } from './sync-client.mjs'
 const BOARDS_EVERY_MS = 5_000
 const LINEAR_EVERY_MS = 10_000
 const DRAIN_EVERY_MS = 2_000
+const LINKS_EVERY_MS = 10_000
+const LINKS_LOOKBACK_MS = 90 * 24 * 3600_000 // on first connect, pick up board links pasted in the last 90 days
 const USERS_EVERY_MS = 10 * 60_000
 const LINEAR_OVERLAP_MS = 2 * 60_000 // re-read a little history each poll; ids dedupe it
 const DEVICE_WINDOW_MS = 1_500 // a new device appears ~0.1-0.5 s after its sign-in connects
@@ -52,6 +54,7 @@ export class Bridge {
 		}
 		every(BOARDS_EVERY_MS, 'boards', () => this.syncBoards())
 		every(LINEAR_EVERY_MS, 'linear', () => this.pollLinear())
+		every(LINKS_EVERY_MS, 'links', () => this.scanBoardLinks())
 		every(DRAIN_EVERY_MS, 'drain', () => this.drain())
 		every(USERS_EVERY_MS, 'users', () => this.refreshLinearUsers())
 	}
@@ -122,7 +125,10 @@ export class Bridge {
 		const teamKeys = (this.store.getJson('linear_account')?.teams ?? []).map((t) => t.key.toUpperCase())
 		const boards = await this.office.boards()
 		for (const b of boards) {
-			const key = ticketKeyIn(b.name, teamKeys)
+			// A ticket ID in the board's name wins; otherwise the newest board link pasted into a ticket.
+			const nameKey = ticketKeyIn(b.name, teamKeys)
+			const ref = nameKey ? null : this.store.latestRef(b.boardId)
+			const key = nameKey ?? ref?.issue_key ?? null
 			const known = this.store.board(b.boardId)
 			const retryError = known?.link_error && Date.now() - (known.seen_at ?? 0) > 60_000
 			const activeAt = Date.parse(b.lastActiveAt ?? '') || null
@@ -131,20 +137,39 @@ export class Bridge {
 				continue
 			}
 			const row = { board_id: b.boardId, name: b.name, issue_key: key, seen_at: Date.now(), active_at: activeAt }
-			if (key) {
-				const issue = await this.linear.issue(key)
-				if (issue) {
-					const same = known?.issue_id === issue.id
-					Object.assign(row, { issue_id: issue.id, issue_title: issue.title, issue_url: issue.url, linked_at: same ? known.linked_at : Date.now() })
-					if (!same) this.store.log('info', `"${b.name}" is now linked to ${issue.identifier}. New comment threads on it go to that ticket.`)
-				} else {
-					row.link_error = `${key} isn't a ticket in Linear (or this key can't see it)`
+			let issue = null
+			if (nameKey) {
+				issue = await this.linear.issue(nameKey)
+				if (!issue) {
+					row.link_error = `${nameKey} isn't a ticket in Linear (or this key can't see it)`
 					if (known?.link_error !== row.link_error) this.store.log('warn', `"${b.name}": ${row.link_error}`)
 				}
+			} else if (ref) {
+				issue = { id: ref.issue_id, identifier: ref.issue_key, title: ref.issue_title, url: ref.issue_url }
 			} else if (known?.issue_id) {
-				this.store.log('info', `"${b.name}" no longer has a ticket ID. Its existing threads keep syncing; new ones won't.`)
+				this.store.log('info', `"${b.name}" isn't linked to a ticket anymore. Its existing threads keep syncing; new ones won't.`)
+			}
+			if (issue) {
+				const same = known?.issue_id === issue.id
+				Object.assign(row, { issue_id: issue.id, issue_title: issue.title, issue_url: issue.url, linked_at: same ? known.linked_at : Date.now() })
+				if (!same) {
+					const how = nameKey ? 'its name has the ticket ID' : 'its link was pasted into the ticket'
+					this.store.log('info', `"${b.name}" is now linked to ${issue.identifier} (${how}). New comment threads on it go to that ticket.`)
+				}
 			}
 			this.store.upsertBoard(row)
+			this.store.setLinkSource(b.boardId, issue ? (nameKey ? 'name' : 'link') : null)
+		}
+		// Show each linked board as a link card on its ticket, once per link.
+		for (const b of this.store.boards()) {
+			if (!b.issue_id || b.card_issue_id === b.issue_id) continue
+			try {
+				await this.linear.addBoardCard({ issueId: b.issue_id, url: `${this.origin}/f/${b.board_id}`, title: b.name })
+				this.store.setCardIssue(b.board_id, b.issue_id)
+			} catch (e) {
+				this.store.log('warn', `Couldn't add the board card to ${b.issue_key}: ${e.message}`)
+				this.store.setCardIssue(b.board_id, b.issue_id) // cosmetic; don't retry forever
+			}
 		}
 		// Hold a live connection to every linked board, and to boards with synced threads.
 		const exists = new Set(boards.map((b) => b.boardId))
@@ -332,6 +357,31 @@ export class Bridge {
 		const ownerUser = ownerEmail && ownerEmail !== author.email ? this.linearUserByEmail(ownerEmail) : null
 		if (ownerUser && !text.includes(ownerUser.url)) body += `\n\ncc ${ownerUser.url}`
 		return body
+	}
+
+	// ---------- board links pasted into Linear ----------
+
+	async scanBoardLinks() {
+		if (!this.linear) return
+		const prefix = `${this.origin}/f/`
+		const cursor = this.store.get('links_cursor') ?? new Date(Date.now() - LINKS_LOOKBACK_MS).toISOString()
+		const since = new Date(Date.parse(cursor) - LINEAR_OVERLAP_MS).toISOString()
+		const found = await this.linear.linksTo(prefix, since)
+		const boardIds = new Set((await this.office.boards()).map((b) => b.boardId))
+		const pattern = new RegExp(`${prefix.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}([A-Za-z0-9_-]+)`, 'g')
+		let newest = cursor
+		let changed = false
+		for (const f of found) {
+			if (f.at > newest) newest = f.at
+			if (f.commentId && this.store.commentByLinear(f.commentId)) continue // the bridge's own comments link back to boards
+			for (const m of f.text.matchAll(pattern)) {
+				if (!boardIds.has(m[1])) continue
+				this.store.addRef({ board_id: m[1], issue_id: f.issue.id, issue_key: f.issue.identifier, issue_title: f.issue.title, issue_url: f.issue.url, at: f.at })
+				changed = true
+			}
+		}
+		this.store.set('links_cursor', newest)
+		if (changed) this.guard('boards', () => this.syncBoards())
 	}
 
 	// ---------- Linear -> board ----------
