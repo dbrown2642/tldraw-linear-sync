@@ -98,14 +98,32 @@ function page(st, person, notice, error) {
 	const synced = st.counts.filter((c) => c.status === 'done').reduce((n, c) => n + c.n, 0)
 
 	const connectForm = `
-		<form method="post" action="/linear/connect" class="connect">
-			<ol>
-				<li>In Linear, open <a href="https://linear.app/settings/account/security" target="_blank" rel="noopener">Settings → Security &amp; access</a> and create a <b>personal API key</b>. Give it full access (the bridge reads tickets and writes comments).</li>
-				<li>Paste it here:</li>
-			</ol>
-			<div class="row"><input name="apiKey" type="password" placeholder="lin_api_…" autocomplete="off" required><button>Connect</button></div>
-			<p class="muted">Comments the bridge copies into Linear are posted with this key, and say who wrote them on the board. The key stays on this server.</p>
-		</form>`
+		<div class="steps">
+			<div class="step">
+				<span class="num">1</span>
+				<div>
+					<p><b>Get a key from Linear.</b> This opens Linear in a new tab:</p>
+					<p><a class="button" href="https://linear.app/settings/account/security" target="_blank" rel="noopener">Open Linear’s API key page ↗</a></p>
+					<p class="muted">There, under <b>Personal API keys</b>, click <b>New API key</b>. Name it <code>tldraw office</code>, leave access as <b>Full access</b>, click <b>Create</b>, then <b>Copy</b>.</p>
+				</div>
+			</div>
+			<div class="step">
+				<span class="num">2</span>
+				<form method="post" action="/linear/connect" id="connect">
+					<p><b>Paste it here.</b> It connects as soon as you paste.</p>
+					<div class="row"><input name="apiKey" id="apiKey" type="password" placeholder="lin_api_…" autocomplete="off" required><button id="go">Connect</button></div>
+					<p class="muted" id="hint">Comments copied into Linear are posted with this key and say who wrote them on the board. The key stays on this server.</p>
+				</form>
+			</div>
+		</div>
+		<script>
+			const input = document.getElementById('apiKey'), form = document.getElementById('connect'), hint = document.getElementById('hint')
+			input.addEventListener('input', () => {
+				const v = input.value.trim()
+				if (/^lin_api_\\w{20,}$/.test(v)) { hint.textContent = 'Checking with Linear…'; document.getElementById('go').disabled = true; form.submit() }
+				else if (v && !v.startsWith('lin_')) hint.textContent = 'That doesn’t look like a Linear key. Keys start with lin_api_.'
+			})
+		</script>`
 
 	const body = !st.connected
 		? `<section class="card">
@@ -184,7 +202,11 @@ header h1 { font-size:22px; margin:0 } header a { color:var(--muted); text-decor
 .row { display:flex; gap:8px; margin:8px 0 } input { flex:1; min-width:0; padding:9px 11px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--text); font:inherit }
 button { padding:9px 16px; border:0; border-radius:8px; background:var(--accent); color:#fff; font:inherit; font-weight:500; cursor:pointer }
 button.quiet { background:transparent; color:var(--muted); border:1px solid var(--line) }
-ol { padding-left:20px } .stats { display:flex; gap:28px; margin-top:14px } .stats b { display:block; font-size:22px } .stats span { color:var(--muted); font-size:13px }
+ol { padding-left:20px }
+.steps { margin-top:16px; display:grid; gap:18px } .step { display:flex; gap:14px } .step > div, .step > form { flex:1; min-width:0 } .step p { margin:0 0 8px }
+.num { flex:none; width:26px; height:26px; border-radius:50%; background:var(--accent); color:#fff; display:grid; place-items:center; font-size:13px; font-weight:600 }
+a.button { display:inline-block; padding:9px 16px; border-radius:8px; background:var(--accent); color:#fff; text-decoration:none; font-weight:500 }
+button:disabled { opacity:.6 } .stats { display:flex; gap:28px; margin-top:14px } .stats b { display:block; font-size:22px } .stats span { color:var(--muted); font-size:13px }
 table { width:100%; border-collapse:collapse; font-size:14px } th { text-align:left; color:var(--muted); font-weight:500; font-size:13px } th,td { padding:8px 6px; border-bottom:1px solid var(--line); vertical-align:top }
 .notice { background:color-mix(in srgb, var(--accent) 12%, var(--card)); border-color:color-mix(in srgb, var(--accent) 35%, var(--line)) }
 .problem, .error { border-color:color-mix(in srgb, var(--bad) 45%, var(--line)) } .warn { color:var(--warn) }
