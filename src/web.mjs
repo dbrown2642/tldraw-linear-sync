@@ -28,9 +28,15 @@ export function startWeb({ bridge, port, secret }) {
 			res.end()
 		}
 		if (!trusted(req)) return send(403, 'forbidden')
+		// Health, for uptime monitors. Public through the proxy, so it carries no names or details.
+		if (req.url === '/health') {
+			const h = bridge.health()
+			res.writeHead(h.ok ? 200 : 503, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+			return res.end(JSON.stringify({ ok: h.ok, problems: h.problems.map((p) => p.public) }))
+		}
 		let person
 		try {
-			person = JSON.parse(req.headers['x-office-person'])
+			person = JSON.parse(String(req.headers['x-office-person']))
 		} catch {
 			return send(403, 'forbidden')
 		}
@@ -42,9 +48,10 @@ export function startWeb({ bridge, port, secret }) {
 			if (req.method === 'POST') {
 				const form = new URLSearchParams(await readBody(req))
 				const account = bridge.store.getJson('linear_account')
-				const mayChange = !account || account.connectedBy?.id === person.id
+				const mayChange = canChange(person, account)
+				const notAllowed = person.adminsExist ? 'Only server admins can change the Linear connection.' : `Only ${account?.connectedBy?.name} can change the Linear connection.`
 				if (url.pathname === '/linear/connect') {
-					if (!mayChange) return back(`Only ${account.connectedBy.name} can change the Linear connection.`)
+					if (!mayChange) return back(notAllowed)
 					const key = form.get('apiKey') ?? ''
 					if (!key.trim()) return back('Paste a Linear API key first.')
 					try {
@@ -53,10 +60,10 @@ export function startWeb({ bridge, port, secret }) {
 						res.writeHead(303, { location: `/linear?error=${encodeURIComponent(`Linear didn't accept that key: ${e.message}`)}` })
 						return res.end()
 					}
-					return back('Connected. Put a ticket ID in a board’s name to link it.')
+					return back('Connected. Paste a board’s link into a Linear ticket to link it.')
 				}
 				if (url.pathname === '/linear/disconnect') {
-					if (!mayChange) return back(`Only ${account.connectedBy.name} can change the Linear connection.`)
+					if (!mayChange) return back(notAllowed)
 					bridge.disconnectLinear(person)
 					return back('Disconnected. Nothing syncs until someone connects again.')
 				}
@@ -76,6 +83,12 @@ export function startWeb({ bridge, port, secret }) {
 	return server
 }
 
+/**
+ * Who may connect or disconnect Linear: server admins if the server has any; otherwise whoever
+ * connected it (and anyone, while it isn't connected).
+ */
+export const canChange = (person, account) => (person.adminsExist ? Boolean(person.admin) : !account || account.connectedBy?.id === person.id)
+
 const readBody = (req) =>
 	new Promise((resolve, reject) => {
 		let s = ''
@@ -93,9 +106,16 @@ function page(st, person, notice, error) {
 	const broken = st.boards.filter((b) => b.link_error)
 	const keys = (a?.teams ?? []).map((t) => t.key)
 	const example = `${keys[0] ?? 'ENG'}-123`
-	const mayChange = !a || a.connectedBy?.id === person.id
+	const mayChange = canChange(person, a)
 	const pending = st.counts.filter((c) => c.status === 'pending').reduce((n, c) => n + c.n, 0)
 	const synced = st.counts.filter((c) => c.status === 'done').reduce((n, c) => n + c.n, 0)
+	const h = st.health
+	const last = (t) => (t ? ago(t) : 'not yet')
+	const healthCard = !st.connected
+		? ''
+		: h.ok
+			? `<section class="card ok"><b>Syncing normally.</b> <span class="muted">Last board → Linear: ${last(h.lastToLinear)} · last Linear → board: ${last(h.lastToBoard)} · checked Linear ${last(h.lastLinearCheck)}</span></section>`
+			: `<section class="card problem"><b>Something’s wrong with syncing</b><ul>${h.problems.map((p) => `<li>${esc(p.message)}</li>`).join('')}</ul><p class="muted">Nothing is lost: comments wait and go through once this is fixed. Last board → Linear: ${last(h.lastToLinear)} · last Linear → board: ${last(h.lastToBoard)}</p></section>`
 
 	const connectForm = `
 		<div class="steps">
@@ -171,11 +191,11 @@ function page(st, person, notice, error) {
 			</section>
 
 			${
-				st.stuck.length
-					? `<section class="card problem">
-						<div class="split"><h2>Comments that haven’t synced yet</h2><form method="post" action="/linear/retry"><button>Retry now</button></form></div>
-						<p class="muted">They’ll keep retrying on their own. Nothing is dropped.</p>
-						<ul>${st.stuck.map((r) => `<li>${r.direction === 'to_linear' ? 'Board → Linear' : 'Linear → board'}: “${esc(r.preview)}” <span class="muted">(${esc(r.error)})</span></li>`).join('')}</ul>
+				st.waiting.length
+					? `<section class="card ${st.waiting.some((r) => Date.now() - r.queued_at > 120_000) ? 'problem' : ''}">
+						<div class="split"><h2>Waiting to sync</h2><form method="post" action="/linear/retry"><button>Retry now</button></form></div>
+						<p class="muted">These keep retrying on their own. Nothing is dropped.</p>
+						<ul>${st.waiting.map((r) => `<li>${r.direction === 'to_linear' ? 'Board → Linear' : 'Linear → board'}: “${esc(r.preview)}” <span class="muted">· waiting ${ago(r.queued_at).replace(' ago', '')}${r.error ? ` · ${esc(r.error)}` : ''}</span></li>`).join('')}</ul>
 					</section>`
 					: ''
 			}
@@ -209,6 +229,7 @@ a.button { display:inline-block; padding:9px 16px; border-radius:8px; background
 button:disabled { opacity:.6 } .stats { display:flex; gap:28px; margin-top:14px } .stats b { display:block; font-size:22px } .stats span { color:var(--muted); font-size:13px }
 table { width:100%; border-collapse:collapse; font-size:14px } th { text-align:left; color:var(--muted); font-weight:500; font-size:13px } th,td { padding:8px 6px; border-bottom:1px solid var(--line); vertical-align:top }
 .notice { background:color-mix(in srgb, var(--accent) 12%, var(--card)); border-color:color-mix(in srgb, var(--accent) 35%, var(--line)) }
+.ok { border-color:color-mix(in srgb, #12b76a 45%, var(--line)) } .ok b { color:#12b76a }
 .problem, .error { border-color:color-mix(in srgb, var(--bad) 45%, var(--line)) } .warn { color:var(--warn) }
 .log { list-style:none; padding:0; margin:0; font-size:14px } .log li { padding:4px 0 } .log .error { color:var(--bad) } .log .warn { color:var(--warn) }
 @media (max-width:560px) { .stats { gap:18px } td .muted { display:block } }
@@ -216,6 +237,7 @@ table { width:100%; border-collapse:collapse; font-size:14px } th { text-align:l
 <body><main>
 <header><h1>Linear</h1><a href="/">← Back to files</a></header>
 ${notice ? `<section class="card notice">${esc(notice)}</section>` : ''}
+${healthCard}
 ${error ? `<section class="card error">${esc(error)}</section>` : ''}
 ${body}
 </main></body></html>`

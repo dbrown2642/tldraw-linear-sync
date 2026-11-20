@@ -14,36 +14,41 @@ const viewer = users[0]
 const teams = [{ id: 't-eng', key: 'ENG', name: 'Engineering' }]
 const issues = [1, 2, 3].map((n) => ({ id: `i-eng-${n}`, identifier: `ENG-${n}`, title: `Mock ticket ${n}`, url: `https://linear.app/acme/issue/ENG-${n}` }))
 const comments = []
+const issueOf = (id) => issues.find((i) => i.id === id)
 const attachments = [] // { issueId, url, title, subtitle, createdAt }
 const calls = []
 
 const handlers = {
 	Viewer: () => ({ viewer, organization: org }),
-	Teams: () => ({ teams: { nodes: teams } }),
-	Users: () => ({ users: { nodes: users } }),
-	Issue: ({ id }) => {
-		const issue = issues.find((i) => i.id === id || i.identifier === id)
-		if (!issue) throw new Error('Entity not found: Issue')
-		return { issue }
-	},
+	Teams: () => ({ teams: { nodes: teams, pageInfo: { hasNextPage: false } } }),
+	Users: () => ({ users: { nodes: users, pageInfo: { hasNextPage: false } } }),
+	Issue: ({ key, number }) => ({ issues: { nodes: issues.filter((i) => i.identifier === `${key}-${number}`) } }),
+	CommentExists: ({ id }) => ({ comments: { nodes: comments.filter((c) => c.id === id) } }),
 	Comments: ({ ids, since }) => ({
 		comments: {
 			nodes: comments.filter((c) => ids.includes(c.issue.id) && c.createdAt > since).sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
 			pageInfo: { hasNextPage: false, endCursor: null },
 		},
 	}),
-	BoardLinks: ({ prefix, since }) => {
-		const issueOf = (id) => issues.find((i) => i.id === id)
-		return {
-			attachments: { nodes: attachments.filter((a) => a.url.startsWith(prefix) && a.createdAt > since).map((a) => ({ ...a, issue: issueOf(a.issueId) })) },
-			issues: { nodes: issues.filter((i) => i.description?.includes(prefix) && i.updatedAt > since) },
-			comments: { nodes: comments.filter((c) => c.body.includes(prefix) && c.createdAt > since).map((c) => ({ ...c, issue: issueOf(c.issue.id) })) },
-		}
-	},
+	LinkAttachments: ({ prefix, since }) => ({
+		attachments: {
+			nodes: attachments.filter((a) => a.url.startsWith(prefix) && a.createdAt > since).map((a) => ({ ...a, issue: issueOf(a.issueId) })),
+			pageInfo: { hasNextPage: false },
+		},
+	}),
+	LinkDescriptions: ({ prefix, since }) => ({
+		issues: { nodes: issues.filter((i) => i.description?.includes(prefix) && i.updatedAt > since), pageInfo: { hasNextPage: false } },
+	}),
+	LinkComments: ({ prefix, since }) => ({
+		comments: {
+			nodes: comments.filter((c) => c.body.includes(prefix) && c.createdAt > since).map((c) => ({ ...c, issue: issueOf(c.issue.id) })),
+			pageInfo: { hasNextPage: false },
+		},
+	}),
 	AttachmentCreate: ({ input }) => {
 		const existing = attachments.find((a) => a.issueId === input.issueId && a.url === input.url)
 		if (existing) Object.assign(existing, input)
-		else attachments.push({ ...input, createdAt: new Date().toISOString() })
+		else attachments.push({ ...input, id: randomUUID(), createdAt: new Date().toISOString(), creator: { email: viewer.email } })
 		return { attachmentCreate: { success: true } }
 	},
 	CommentCreate: ({ input }) => {

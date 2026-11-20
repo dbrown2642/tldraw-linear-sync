@@ -3,56 +3,117 @@ import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
--- A board's current link. linked_at: threads started before this aren't synced.
-CREATE TABLE IF NOT EXISTS boards (
-	board_id TEXT PRIMARY KEY, name TEXT, issue_key TEXT, issue_id TEXT, issue_title TEXT, issue_url TEXT,
-	link_error TEXT, linked_at INTEGER, server_clock INTEGER NOT NULL DEFAULT -1, seen_at INTEGER, active_at INTEGER
-);
--- Board links pasted into Linear tickets. The newest one decides a board's ticket
--- (unless the board's name has a ticket ID, which wins).
-CREATE TABLE IF NOT EXISTS board_refs (
-	board_id TEXT NOT NULL, issue_id TEXT NOT NULL, issue_key TEXT, issue_title TEXT, issue_url TEXT, at TEXT NOT NULL,
-	PRIMARY KEY (board_id, issue_id)
-);
--- Each synced thread stays with the issue it was first synced to.
-CREATE TABLE IF NOT EXISTS threads (
-	thread_id TEXT PRIMARY KEY, board_id TEXT NOT NULL, issue_id TEXT NOT NULL,
-	root_linear_id TEXT NOT NULL UNIQUE, origin TEXT NOT NULL, created_at INTEGER NOT NULL
-);
--- One row per comment that exists on both sides. Inserted before the write (outbox),
--- so a crash between "sent" and "recorded" retries with the same ids instead of duplicating.
-CREATE TABLE IF NOT EXISTS comments (
-	tldraw_id TEXT PRIMARY KEY, linear_id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, board_id TEXT NOT NULL,
-	direction TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL,
-	attempts INTEGER NOT NULL DEFAULT 0, next_try_at INTEGER NOT NULL DEFAULT 0, error TEXT,
-	created_at INTEGER NOT NULL, done_at INTEGER
-);
-CREATE INDEX IF NOT EXISTS comments_pending ON comments (status, created_at);
--- tldraw stamps comments with a per-device id; this maps devices to signed-in people.
-CREATE TABLE IF NOT EXISTS devices (device_id TEXT PRIMARY KEY, person_id TEXT NOT NULL, name TEXT, bound_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, level TEXT NOT NULL, message TEXT NOT NULL);
-`
+/**
+ * @typedef {{ board_id: string, name: string | null, issue_key: string | null, issue_id: string | null,
+ *   issue_title: string | null, issue_url: string | null, link_error: string | null, linked_at: number | null,
+ *   server_clock: number, seen_at: number | null, active_at: number | null, link_source: string | null,
+ *   card_issue_id: string | null }} BoardRow
+ * @typedef {{ thread_id: string, board_id: string, issue_id: string, root_linear_id: string, origin: 'board' | 'linear',
+ *   created_at: number }} ThreadRow
+ * @typedef {{ tldraw_id: string, linear_id: string, thread_id: string, board_id: string,
+ *   direction: 'to_linear' | 'to_board', status: 'pending' | 'done' | 'skipped', payload: string, attempts: number,
+ *   next_try_at: number, error: string | null, created_at: number, queued_at: number, done_at: number | null }} CommentRow
+ * @typedef {{ device_id: string, person_id: string, name: string | null, bound_at: number, conflict: number }} DeviceRow
+ * @typedef {{ board_id: string, source: string, issue_id: string, issue_key: string, issue_title: string,
+ *   issue_url: string, first_seen: string }} BoardLinkRow
+ * @typedef {{ id: number, at: number, level: string, message: string }} EventRow
+ */
+
+/**
+ * Schema changes, applied in order and recorded in PRAGMA user_version. Never edit an entry
+ * that has shipped; add a new one. Entries can be SQL or a function for conditional steps.
+ */
+const MIGRATIONS = [
+	// 1: the original schema (IF NOT EXISTS: databases from before versioning already have it).
+	`CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+	CREATE TABLE IF NOT EXISTS boards (
+		board_id TEXT PRIMARY KEY, name TEXT, issue_key TEXT, issue_id TEXT, issue_title TEXT, issue_url TEXT,
+		link_error TEXT, linked_at INTEGER, server_clock INTEGER NOT NULL DEFAULT -1, seen_at INTEGER, active_at INTEGER
+	);
+	CREATE TABLE IF NOT EXISTS threads (
+		thread_id TEXT PRIMARY KEY, board_id TEXT NOT NULL, issue_id TEXT NOT NULL,
+		root_linear_id TEXT NOT NULL UNIQUE, origin TEXT NOT NULL, created_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS comments (
+		tldraw_id TEXT PRIMARY KEY, linear_id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, board_id TEXT NOT NULL,
+		direction TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL,
+		attempts INTEGER NOT NULL DEFAULT 0, next_try_at INTEGER NOT NULL DEFAULT 0, error TEXT,
+		created_at INTEGER NOT NULL, done_at INTEGER
+	);
+	CREATE INDEX IF NOT EXISTS comments_pending ON comments (status, created_at);
+	CREATE TABLE IF NOT EXISTS devices (device_id TEXT PRIMARY KEY, person_id TEXT NOT NULL, name TEXT, bound_at INTEGER NOT NULL);
+	CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, level TEXT NOT NULL, message TEXT NOT NULL);`,
+	// 2: board cards, link sources, device conflicts, queue times.
+	(db) => {
+		addColumn(db, 'boards', 'link_source TEXT')
+		addColumn(db, 'boards', 'card_issue_id TEXT')
+		addColumn(db, 'devices', 'conflict INTEGER NOT NULL DEFAULT 0')
+		addColumn(db, 'comments', 'queued_at INTEGER')
+		db.exec(`UPDATE comments SET queued_at = coalesce(done_at, created_at) WHERE queued_at IS NULL`)
+		// Board links pasted into tickets, one row per place the link appears. first_seen never
+		// changes, so editing an old ticket can't make it "newest" again.
+		db.exec(`DROP TABLE IF EXISTS board_refs;
+			CREATE TABLE board_links (
+				board_id TEXT NOT NULL, source TEXT NOT NULL, issue_id TEXT NOT NULL, issue_key TEXT, issue_title TEXT,
+				issue_url TEXT, first_seen TEXT NOT NULL, PRIMARY KEY (board_id, source)
+			);`)
+	},
+]
+
+function addColumn(db, table, column) {
+	const name = column.split(' ')[0]
+	const has = db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === name)
+	if (!has) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`)
+}
+
+function migrate(db) {
+	const version = Number(db.prepare('PRAGMA user_version').get().user_version)
+	for (let i = version; i < MIGRATIONS.length; i++) {
+		db.exec('BEGIN')
+		try {
+			const step = MIGRATIONS[i]
+			if (typeof step === 'string') db.exec(step)
+			else step(db)
+			db.exec(`PRAGMA user_version = ${i + 1}`)
+			db.exec('COMMIT')
+		} catch (e) {
+			db.exec('ROLLBACK')
+			throw new Error(`bridge database migration ${i + 1} failed: ${e.message}`)
+		}
+	}
+}
 
 export function openStore(path) {
-	mkdirSync(dirname(path), { recursive: true })
-	const db = new DatabaseSync(path)
+	const dir = dirname(path)
+	mkdirSync(dir, { recursive: true })
+	// The database (and its -wal/-shm files) holds the Linear key: keep the whole folder private.
 	try {
-		chmodSync(path, 0o600) // holds the Linear key
+		chmodSync(dir, 0o700)
 	} catch {}
+	const db = new DatabaseSync(path)
 	db.exec('PRAGMA journal_mode = WAL')
-	db.exec(SCHEMA)
-	for (const col of ['link_source TEXT', 'card_issue_id TEXT']) {
-		try {
-			db.exec(`ALTER TABLE boards ADD COLUMN ${col}`)
-		} catch {} // already there
-	}
+	db.exec('PRAGMA busy_timeout = 5000')
+	migrate(db)
 	const q = (sql) => db.prepare(sql)
+	/** Rows come back untyped from node:sqlite; the typedefs above describe them. */
+	const any = (v) => /** @type {any} */ (v)
+	const tx = (fn) => {
+		db.exec('BEGIN')
+		try {
+			const out = fn()
+			db.exec('COMMIT')
+			return out
+		} catch (e) {
+			db.exec('ROLLBACK')
+			throw e
+		}
+	}
 
 	const store = {
 		db,
-		get: (key) => q('SELECT value FROM settings WHERE key = ?').get(key)?.value ?? null,
+		tx,
+		/** @returns {string | null} */
+		get: (key) => /** @type {string | null} */ (any(q('SELECT value FROM settings WHERE key = ?').get(key))?.value ?? null),
 		set: (key, value) =>
 			value == null
 				? q('DELETE FROM settings WHERE key = ?').run(key)
@@ -60,61 +121,113 @@ export function openStore(path) {
 		getJson: (key) => JSON.parse(store.get(key) ?? 'null'),
 		setJson: (key, value) => store.set(key, value == null ? null : JSON.stringify(value)),
 
-		board: (id) => q('SELECT * FROM boards WHERE board_id = ?').get(id) ?? null,
-		boards: () => q('SELECT * FROM boards ORDER BY name').all(),
+		// ----- boards -----
+		board: (id) => /** @type {BoardRow | null} */ (any(q('SELECT * FROM boards WHERE board_id = ?').get(id)) ?? null),
+		boards: () => /** @type {BoardRow[]} */ (any(q('SELECT * FROM boards ORDER BY name').all())),
 		upsertBoard: (b) =>
-			q(`INSERT INTO boards (board_id, name, issue_key, issue_id, issue_title, issue_url, link_error, linked_at, seen_at, active_at)
-				VALUES ($board_id, $name, $issue_key, $issue_id, $issue_title, $issue_url, $link_error, $linked_at, $seen_at, $active_at)
+			q(`INSERT INTO boards (board_id, name, issue_key, issue_id, issue_title, issue_url, link_error, linked_at, seen_at, active_at, link_source)
+				VALUES ($board_id, $name, $issue_key, $issue_id, $issue_title, $issue_url, $link_error, $linked_at, $seen_at, $active_at, $link_source)
 				ON CONFLICT (board_id) DO UPDATE SET name = excluded.name, issue_key = excluded.issue_key, issue_id = excluded.issue_id,
 					issue_title = excluded.issue_title, issue_url = excluded.issue_url, link_error = excluded.link_error,
-					linked_at = excluded.linked_at, seen_at = excluded.seen_at, active_at = excluded.active_at`).run(withNulls(b, ['board_id', 'name', 'issue_key', 'issue_id', 'issue_title', 'issue_url', 'link_error', 'linked_at', 'seen_at', 'active_at'])),
-		setLinkSource: (id, source) => q('UPDATE boards SET link_source = ? WHERE board_id = ?').run(source, id),
+					linked_at = excluded.linked_at, seen_at = excluded.seen_at, active_at = excluded.active_at,
+					link_source = excluded.link_source`).run(
+				withNulls(b, ['board_id', 'name', 'issue_key', 'issue_id', 'issue_title', 'issue_url', 'link_error', 'linked_at', 'seen_at', 'active_at', 'link_source'])
+			),
 		setCardIssue: (id, issueId) => q('UPDATE boards SET card_issue_id = ? WHERE board_id = ?').run(issueId, id),
-		addRef: (r) =>
-			q(`INSERT INTO board_refs (board_id, issue_id, issue_key, issue_title, issue_url, at) VALUES (?, ?, ?, ?, ?, ?)
-				ON CONFLICT (board_id, issue_id) DO UPDATE SET at = max(at, excluded.at), issue_key = excluded.issue_key,
-					issue_title = excluded.issue_title, issue_url = excluded.issue_url`).run(r.board_id, r.issue_id, r.issue_key, r.issue_title, r.issue_url, r.at),
-		latestRef: (boardId) => q('SELECT * FROM board_refs WHERE board_id = ? ORDER BY at DESC LIMIT 1').get(boardId) ?? null,
-		setServerClock: (id, clock) => q('UPDATE boards SET server_clock = ? WHERE board_id = ?').run(clock, id),
-		forgetBoard: (id) => q('DELETE FROM boards WHERE board_id = ?').run(id),
 
-		thread: (id) => q('SELECT * FROM threads WHERE thread_id = ?').get(id) ?? null,
-		threadByRoot: (linearId) => q('SELECT * FROM threads WHERE root_linear_id = ?').get(linearId) ?? null,
+		/** Record a place a board's link appears. Returns true if it's new. */
+		addBoardLink: (l) =>
+			q(`INSERT INTO board_links (board_id, source, issue_id, issue_key, issue_title, issue_url, first_seen)
+				VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (board_id, source) DO NOTHING`).run(
+				l.board_id, l.source, l.issue_id, l.issue_key, l.issue_title, l.issue_url, l.first_seen
+			).changes > 0,
+		/** The ticket a board was most recently pasted into. */
+		latestBoardLink: (boardId) => /** @type {BoardLinkRow | null} */ (any(q('SELECT * FROM board_links WHERE board_id = ? ORDER BY first_seen DESC, source DESC LIMIT 1').get(boardId)) ?? null),
+
+		// ----- threads -----
+		thread: (id) => /** @type {ThreadRow | null} */ (any(q('SELECT * FROM threads WHERE thread_id = ?').get(id)) ?? null),
+		threadByRoot: (linearId) => /** @type {ThreadRow | null} */ (any(q('SELECT * FROM threads WHERE root_linear_id = ?').get(linearId)) ?? null),
 		addThread: (t) =>
 			q('INSERT INTO threads (thread_id, board_id, issue_id, root_linear_id, origin, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(
 				t.thread_id, t.board_id, t.issue_id, t.root_linear_id, t.origin, Date.now()
 			),
-		threadCount: (boardId) => q('SELECT count(*) n FROM threads WHERE board_id = ?').get(boardId).n,
-		issuesWithThreads: () => q('SELECT DISTINCT issue_id FROM threads').all().map((r) => r.issue_id),
-		boardsWithThreads: () => q('SELECT DISTINCT board_id FROM threads').all().map((r) => r.board_id),
+		forgetThread: (id) => q('DELETE FROM threads WHERE thread_id = ?').run(id),
+		threadCount: (boardId) => /** @type {number} */ (any(q('SELECT count(*) n FROM threads WHERE board_id = ?').get(boardId)).n),
+		issuesWithThreads: () => /** @type {string[]} */ (q('SELECT DISTINCT issue_id FROM threads').all().map((r) => r.issue_id)),
+		boardsWithThreads: () => /** @type {string[]} */ (q('SELECT DISTINCT board_id FROM threads').all().map((r) => r.board_id)),
 
-		comment: (tldrawId) => q('SELECT * FROM comments WHERE tldraw_id = ?').get(tldrawId) ?? null,
-		commentByLinear: (linearId) => q('SELECT * FROM comments WHERE linear_id = ?').get(linearId) ?? null,
+		// ----- comments (the outbox) -----
+		comment: (tldrawId) => /** @type {CommentRow | null} */ (any(q('SELECT * FROM comments WHERE tldraw_id = ?').get(tldrawId)) ?? null),
+		commentByLinear: (linearId) => /** @type {CommentRow | null} */ (any(q('SELECT * FROM comments WHERE linear_id = ?').get(linearId)) ?? null),
 		addComment: (c) =>
-			q(`INSERT INTO comments (tldraw_id, linear_id, thread_id, board_id, direction, status, payload, created_at)
-				VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`).run(c.tldraw_id, c.linear_id, c.thread_id, c.board_id, c.direction, JSON.stringify(c.payload), c.created_at),
+			q(`INSERT INTO comments (tldraw_id, linear_id, thread_id, board_id, direction, status, payload, created_at, queued_at)
+				VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`).run(
+				c.tldraw_id, c.linear_id, c.thread_id, c.board_id, c.direction, JSON.stringify(c.payload), c.created_at, Date.now()
+			),
 		due: (direction, now = Date.now()) =>
-			q(`SELECT * FROM comments WHERE direction = ? AND status = 'pending' AND next_try_at <= ? ORDER BY created_at`).all(direction, now),
+			/** @type {CommentRow[]} */ (any(q(`SELECT * FROM comments WHERE direction = ? AND status = 'pending' AND next_try_at <= ? ORDER BY created_at`).all(direction, now))),
 		markDone: (tldrawId) => q(`UPDATE comments SET status = 'done', error = NULL, done_at = ? WHERE tldraw_id = ?`).run(Date.now(), tldrawId),
+		/** Deliberately not sent (e.g. deleted before it could be). Kept so it's never picked up again. */
+		markSkipped: (tldrawId, reason) => q(`UPDATE comments SET status = 'skipped', error = ?, done_at = ? WHERE tldraw_id = ?`).run(reason, Date.now(), tldrawId),
 		markRetry: (tldrawId, error, attempts) => {
 			// 5s, 10s, 20s ... capped at 10 minutes. Never gives up: "no lost comments".
 			const delay = Math.min(5000 * 2 ** attempts, 10 * 60 * 1000)
 			q(`UPDATE comments SET attempts = ?, error = ?, next_try_at = ? WHERE tldraw_id = ?`).run(attempts + 1, error, Date.now() + delay, tldrawId)
 		},
+		/** Note why a row is waiting without counting it as a failed attempt. */
+		noteWaiting: (tldrawId, reason) => q(`UPDATE comments SET error = ? WHERE tldraw_id = ?`).run(reason, tldrawId),
+		/**
+		 * The thread's first comment won't be sent: make its next waiting comment the first one, so
+		 * replies don't point at a Linear comment that will never exist. Returns false if none left.
+		 */
+		promoteRoot: (threadId) =>
+			tx(() => {
+				const next = /** @type {CommentRow | undefined} */ (any(q(`SELECT * FROM comments WHERE thread_id = ? AND direction = 'to_linear' AND status = 'pending' ORDER BY created_at LIMIT 1`).get(threadId)))
+				if (!next) {
+					q('DELETE FROM threads WHERE thread_id = ?').run(threadId)
+					return false
+				}
+				q(`UPDATE comments SET payload = ? WHERE tldraw_id = ?`).run(JSON.stringify({ ...JSON.parse(next.payload), root: true }), next.tldraw_id)
+				q('UPDATE threads SET root_linear_id = ? WHERE thread_id = ?').run(next.linear_id, threadId)
+				return true
+			}),
 		retryNow: () => q(`UPDATE comments SET next_try_at = 0 WHERE status = 'pending'`).run(),
 		counts: () => q(`SELECT direction, status, count(*) n FROM comments GROUP BY direction, status`).all(),
-		stuck: () => q(`SELECT * FROM comments WHERE status = 'pending' AND attempts > 0 ORDER BY created_at LIMIT 20`).all(),
+		/** Waiting comments, oldest first. */
+		waiting: (limit = 20) => /** @type {CommentRow[]} */ (any(q(`SELECT * FROM comments WHERE status = 'pending' ORDER BY queued_at LIMIT ?`).all(limit))),
+		oldestWaitingSince: () => /** @type {number | null} */ (any(q(`SELECT min(queued_at) t FROM comments WHERE status = 'pending'`).get()).t ?? null),
+		lastDone: (direction) => /** @type {number | null} */ (any(q(`SELECT max(done_at) t FROM comments WHERE direction = ? AND status = 'done'`).get(direction)).t ?? null),
 
-		device: (id) => q('SELECT * FROM devices WHERE device_id = ?').get(id) ?? null,
-		bindDevice: (id, personId, name) =>
-			q('INSERT INTO devices (device_id, person_id, name, bound_at) VALUES (?, ?, ?, ?) ON CONFLICT (device_id) DO UPDATE SET person_id = excluded.person_id, name = excluded.name, bound_at = excluded.bound_at').run(id, personId, name, Date.now()),
+		// ----- devices -----
+		/** The person a device belongs to, or null if unknown or disputed. */
+		device: (id) => /** @type {DeviceRow | null} */ (any(q('SELECT * FROM devices WHERE device_id = ? AND conflict = 0').get(id)) ?? null),
+		devicesOf: (personId) => /** @type {DeviceRow[]} */ (any(q('SELECT * FROM devices WHERE person_id = ? AND conflict = 0 ORDER BY bound_at DESC').all(personId))),
+		/**
+		 * Record that a device belongs to a person. If it was already matched to someone else, the
+		 * evidence disagrees: stop trusting it at all (their comments show as "Someone").
+		 * Returns 'new' | 'same' | 'conflict'.
+		 */
+		bindDevice: (id, personId, name) => {
+			const existing = /** @type {DeviceRow | undefined} */ (any(q('SELECT * FROM devices WHERE device_id = ?').get(id)))
+			if (!existing) {
+				q('INSERT INTO devices (device_id, person_id, name, bound_at) VALUES (?, ?, ?, ?)').run(id, personId, name, Date.now())
+				return 'new'
+			}
+			if (existing.conflict) return 'conflict'
+			if (existing.person_id === personId) return 'same'
+			q('UPDATE devices SET conflict = 1 WHERE device_id = ?').run(id)
+			return 'conflict'
+		},
 
+		// ----- activity log -----
 		log: (level, message) => {
 			q('INSERT INTO events (at, level, message) VALUES (?, ?, ?)').run(Date.now(), level, message)
 			q('DELETE FROM events WHERE id <= (SELECT max(id) - 500 FROM events)').run()
-			console[level === 'error' ? 'error' : 'log'](`[bridge] ${level}: ${message}`)
+			const line = JSON.stringify({ time: new Date().toISOString(), level, message })
+			if (level === 'error') console.error(line)
+			else console.log(line)
 		},
-		events: (limit = 30) => q('SELECT * FROM events ORDER BY id DESC LIMIT ?').all(limit),
+		events: (limit = 30) => /** @type {EventRow[]} */ (any(q('SELECT * FROM events ORDER BY id DESC LIMIT ?').all(limit))),
 	}
 	return store
 }

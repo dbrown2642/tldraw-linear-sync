@@ -7,7 +7,12 @@ export class Office {
 	}
 
 	async get(path) {
-		const res = await fetch(this.origin + path, { headers: this.headers })
+		let res
+		try {
+			res = await fetch(this.origin + path, { headers: this.headers, signal: AbortSignal.timeout(10_000) })
+		} catch (e) {
+			throw new Error(`can't reach tldraw office (${e.message})`)
+		}
 		if (!res.ok) throw new Error(`tldraw office ${path} answered ${res.status}`)
 		return res.json()
 	}

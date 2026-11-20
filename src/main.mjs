@@ -9,7 +9,22 @@ if (!env.BRIDGE_SECRET) {
 	console.error('BRIDGE_SECRET is not set. It must match the one tldraw office’s sign-in module uses.')
 	process.exit(1)
 }
-const store = openStore(env.BRIDGE_DB ?? 'bridge-data/bridge.sqlite')
+// Anything unexpected: record it and exit. The supervisor (systemd in production, dev/up.sh
+// locally) restarts the bridge, and the outbox means it picks up exactly where it left off.
+let store
+const die = (what) => (err) => {
+	const message = `${what}: ${err?.stack ?? err}`
+	try {
+		store?.log('error', `The bridge crashed and is restarting. ${message}`)
+	} catch {
+		console.error(message)
+	}
+	process.exit(1)
+}
+process.on('uncaughtException', die('uncaught exception'))
+process.on('unhandledRejection', die('unhandled rejection'))
+
+store = openStore(env.BRIDGE_DB ?? 'bridge-data/bridge.sqlite')
 const office = new Office({ origin: env.OFFICE_URL ?? 'http://127.0.0.1:3333', secret: env.BRIDGE_SECRET })
 const bridge = new Bridge({ store, office })
 const port = Number(env.BRIDGE_PORT ?? 3334)

@@ -13,6 +13,7 @@
 //    tell who wrote a comment (tldraw stamps comments with a per-device id, not the sign-in).
 // 3. Serve the bridge's settings page at /linear, behind tldraw office's own sign-in.
 import { createHash, timingSafeEqual } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
@@ -66,16 +67,34 @@ export function bridgeHooks({
 		connections.push(entry)
 	}
 
-	async function proxyToBridge(request, url, person) {
-		const headers = new Headers({ 'x-bridge-secret': secret ?? '', 'x-office-person': JSON.stringify(person) })
+	/** Server admins from office-server.json (`auth.admins`), re-read so edits apply without a restart. */
+	const isAdmin = (personId) => {
+		try {
+			const config = JSON.parse(readFileSync(join(dataDir, 'office-server.json'), 'utf8'))
+			const admins = config?.auth?.admins ?? []
+			return { any: admins.length > 0, me: admins.includes(personId) }
+		} catch {
+			return { any: false, me: false }
+		}
+	}
+
+	async function proxyToBridge(request, url, person, path = url.pathname) {
+		// Never pass session tokens on: drop `?token=` from what the bridge sees.
+		const search = new URLSearchParams(url.search)
+		search.delete('token')
+		const qs = search.toString()
+		const admin = person ? isAdmin(person.id) : { any: false, me: false }
+		const headers = new Headers({ 'x-bridge-secret': secret ?? '' })
+		if (person) headers.set('x-office-person', JSON.stringify({ ...person, admin: admin.me, adminsExist: admin.any }))
 		const type = request.headers.get('content-type')
 		if (type) headers.set('content-type', type)
 		try {
-			const res = await fetch(bridgeUrl + url.pathname + url.search, {
+			const res = await fetch(bridgeUrl + path + (qs ? `?${qs}` : ''), {
 				method: request.method,
 				headers,
 				body: ['GET', 'HEAD'].includes(request.method) ? undefined : await request.text(),
 				redirect: 'manual',
+				signal: AbortSignal.timeout(20_000),
 			})
 			const out = new Headers(res.headers)
 			for (const h of ['content-length', 'transfer-encoding', 'connection', 'keep-alive']) out.delete(h)
@@ -111,9 +130,20 @@ export function bridgeHooks({
 				const since = Number(url.searchParams.get('since') ?? 0)
 				return Response.json(connections.filter((c) => (!board || c.boardId === board) && c.at >= since))
 			}
+			// Public, for an uptime monitor: is syncing healthy? No names or details.
+			if (url.pathname === '/linear/health') {
+				const res = await proxyToBridge(request, url, null, '/health')
+				return res.status === 503 && res.headers.get('content-type')?.includes('text/html')
+					? Response.json({ ok: false, problems: ['The Linear bridge isn’t running.'] }, { status: 503 })
+					: res
+			}
 			if (url.pathname === '/linear' || url.pathname.startsWith('/linear/')) {
 				const person = personOf(request, url)
 				if (!person) return Response.redirect(`${url.origin}${signInPath}?returnTo=${encodeURIComponent(url.pathname)}`, 302)
+				// Changes must come from the settings page itself, not from another site's form.
+				if (!['GET', 'HEAD'].includes(request.method) && request.headers.get('origin') !== url.origin) {
+					return new Response('This change has to be made from the Linear settings page.', { status: 403 })
+				}
 				return proxyToBridge(request, url, person)
 			}
 			return null

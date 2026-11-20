@@ -1,0 +1,297 @@
+// Scenario tests for the sync engine, with fake tldraw office, Linear and board connections.
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, it } from 'node:test'
+import { Bridge } from '../src/bridge.mjs'
+import { openStore } from '../src/store.mjs'
+
+const ORIGIN = 'https://office.test'
+const BOARD = 'board1'
+const ISSUE = { id: 'issue-1', identifier: 'ENG-1', title: 'Ticket', url: 'https://linear.app/x/issue/ENG-1' }
+const body = (t) => ({ type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: t }] }] })
+
+class FakeClient extends EventEmitter {
+	constructor(records = []) {
+		super()
+		this.records = new Map(records.map((r) => [r.id, r]))
+		this.isOpen = true
+		this.pushed = []
+		this.failPuts = 0
+	}
+	byType = (t) => [...this.records.values()].filter((r) => r.typeName === t)
+	async connect() {}
+	async put(records) {
+		if (!this.isOpen) throw new Error('board connection is not open')
+		if (this.failPuts-- > 0) throw new Error('connection closed (1006)')
+		this.pushed.push(...records)
+		for (const r of records) this.records.set(r.id, r)
+		return { action: 'commit' }
+	}
+	close() {}
+}
+
+class FakeLinear {
+	constructor() {
+		this.comments = []
+		this.failCreates = 0
+		this.loseAnswers = 0
+		this.links = []
+	}
+	async createComment(c) {
+		if (this.failCreates-- > 0) throw new Error('Linear is down')
+		if (this.comments.some((x) => x.id === c.id)) throw new Error('id taken') // duplicate guard, like Linear
+		this.comments.push(c)
+		if (this.loseAnswers-- > 0) throw new Error('socket hang up') // it worked, but we never heard back
+	}
+	async commentExists(id) {
+		return this.comments.some((c) => c.id === id)
+	}
+	async issue(key) {
+		return key === 'ENG-1' ? ISSUE : null
+	}
+	async linksTo() {
+		return this.links
+	}
+	async addBoardCard() {}
+	async users() {
+		return [{ email: 'alice@x.test', url: 'https://linear.app/x/profiles/alice', displayName: 'alice', name: 'Alice' }]
+	}
+	async teams() {
+		return [{ key: 'ENG' }]
+	}
+	async commentsSince() {
+		return []
+	}
+}
+
+function setup({ records = [], boardName = 'ENG-1 Board', everyone = 'editor', access = [], users = [] } = {}) {
+	const store = openStore(join(mkdtempSync(join(tmpdir(), 'bridge-test-')), 'b.sqlite'))
+	store.setJson('linear_account', { viewer: { email: 'poster@x.test' }, teams: [{ key: 'ENG' }], connectedBy: { id: 'dev:poster@x.test' } })
+	const office = {
+		headers: {},
+		boards: async () => [{ boardId: BOARD, name: boardName, lastActiveAt: new Date().toISOString() }],
+		board: async () => ({ schema: { serialized: {} } }),
+		access: async () => ({ access, everyone }),
+		directory: async () => ({ people: [{ id: 'dev:alice@x.test', name: 'Alice' }], users }),
+		connections: async () => [],
+	}
+	const linear = new FakeLinear()
+	const client = new FakeClient([{ id: 'page:page', typeName: 'page', index: 'a1' }, ...records])
+	let now = Date.now()
+	const bridge = new Bridge({ store, office, makeLinear: () => linear, makeClient: () => client, now: () => now })
+	bridge.linear = linear
+	bridge.origin = ORIGIN
+	bridge.self = { id: 'dev:bridge', name: 'Linear' }
+	bridge.kick = () => {} // tests decide when sending happens
+	const drain = () => bridge.guard('drain', () => bridge.drain())
+	return { store, office, linear, client, bridge, drain, tick: (ms) => (now += ms) }
+}
+
+const thread = (id, extra = {}) => ({ id, typeName: 'comment-thread', pageId: 'page:page', anchor: { type: 'point', x: 0, y: 0 }, createdBy: 'dev:alice@x.test', createdAt: 1, resolved: null, isDeleted: false, meta: {}, ...extra })
+const comment = (id, threadId, createdAt, extra = {}) => ({ id, typeName: 'comment', threadId, pageId: 'page:page', authorId: 'dev:alice@x.test', createdAt, editedAt: null, body: body(id), isDeleted: false, meta: {}, ...extra })
+
+describe('board -> Linear', () => {
+	it('brings a newly linked board’s open threads over, first comment first, resolved ones left out', async () => {
+		const t = setup({ records: [
+			thread('comment-thread:open'), comment('comment:reply', 'comment-thread:open', 20), comment('comment:first', 'comment-thread:open', 10),
+			thread('comment-thread:done', { resolved: { at: 1, by: 'x' } }), comment('comment:old', 'comment-thread:done', 5),
+		] })
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10)) // let the board connect
+		await t.drain()
+		await t.drain()
+		assert.deepEqual(t.linear.comments.map((c) => c.body.split('\n').at(-1)), ['comment:first', '**Alice:** comment:reply'])
+		assert.equal(t.linear.comments[1].parentId, t.linear.comments[0].id)
+		assert.equal(t.linear.comments[0].issueId, ISSUE.id)
+	})
+
+	it('doesn’t post twice when Linear saved the comment but the answer was lost', async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1)] })
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		t.linear.loseAnswers = 1
+		await t.drain()
+		assert.equal(t.linear.comments.length, 1)
+		assert.equal(t.store.comment('comment:a').status, 'done')
+	})
+
+	it('keeps retrying while Linear is down, then delivers exactly once', async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1)] })
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		t.linear.failCreates = 3
+		for (let i = 0; i < 4; i++) {
+			t.store.retryNow()
+			await t.drain()
+		}
+		assert.equal(t.linear.comments.length, 1)
+		assert.equal(t.store.comment('comment:a').status, 'done')
+	})
+
+	it('when a thread’s first comment is deleted before sending, the reply becomes the first', async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:1', 'comment-thread:a', 1), comment('comment:2', 'comment-thread:a', 2)] })
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		t.client.records.set('comment:1', { ...t.client.records.get('comment:1'), isDeleted: true })
+		await t.drain()
+		await t.drain()
+		assert.equal(t.linear.comments.length, 1)
+		assert.equal(t.linear.comments[0].parentId, undefined, 'posted as a new thread, not a reply to nothing')
+		assert.equal(t.store.comment('comment:1').status, 'skipped')
+	})
+
+	it('ignores comments that came from Linear (no echo)', async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1, { meta: { linear: { commentId: 'L' } } })] })
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await t.drain()
+		assert.equal(t.linear.comments.length, 0)
+	})
+
+	it('doesn’t trust a name a device gave itself', async () => {
+		const t = setup({ users: [{ id: 'device1', name: 'poster' }] })
+		const who = await t.bridge.authorOf('device1')
+		assert.equal(who.email, null)
+		assert.match(who.name, /unverified/)
+	})
+
+	it('escapes markdown in names so they can’t inject links', async () => {
+		const t = setup({ boardName: 'ENG-1 [click](https://evil.test)', records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1)] })
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await t.drain()
+		assert.ok(!t.linear.comments[0].body.includes('[click](https://evil.test)'))
+	})
+})
+
+describe('Linear -> board', () => {
+	it('retries a reply when the board connection drops mid-send, without stalling other work', async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1)] })
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await t.drain()
+		const root = t.linear.comments[0]
+		t.client.failPuts = 1
+		t.bridge.takeLinearComment({ id: 'L-reply', body: 'reply from Linear', createdAt: new Date().toISOString(), parent: { id: root.id }, issue: { id: ISSUE.id }, user: { name: 'Alice', email: 'alice@x.test' } })
+		await t.drain()
+		assert.equal(t.client.pushed.length, 0)
+		assert.equal(t.bridge.jobs.drain.busySince, undefined, 'drain finished instead of hanging')
+		t.store.retryNow()
+		await t.drain()
+		assert.equal(t.client.pushed.length, 1)
+		assert.equal(t.client.pushed[0].authorId, 'dev:alice@x.test')
+	})
+
+	it('doesn’t bring back comments the bridge itself posted (no echo)', async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1)] })
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await t.drain()
+		const ours = t.linear.comments[0]
+		t.bridge.takeLinearComment({ id: ours.id, body: ours.body, createdAt: new Date().toISOString(), parent: null, issue: { id: ISSUE.id }, user: {} })
+		await t.drain()
+		assert.equal(t.client.pushed.length, 0)
+	})
+})
+
+describe('losing the bridge’s records (e.g. restoring an old backup)', () => {
+	it('re-syncs without duplicating anything in either direction', async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1)] })
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await t.drain()
+		const root = t.linear.comments[0]
+		t.bridge.takeLinearComment({ id: 'L-reply', body: 'from Linear', createdAt: new Date().toISOString(), parent: { id: root.id }, issue: { id: ISSUE.id }, user: { name: 'Alice', email: 'alice@x.test' } })
+		await t.drain()
+		assert.equal(t.linear.comments.length, 1)
+		assert.equal(t.client.pushed.length, 1)
+
+		// A fresh bridge with empty records, same Linear and board.
+		const store2 = openStore(join(mkdtempSync(join(tmpdir(), 'bridge-test-')), 'b.sqlite'))
+		store2.setJson('linear_account', t.store.getJson('linear_account'))
+		const office = { ...t.bridge.office }
+		const b2 = new Bridge({ store: store2, office, makeLinear: () => t.linear, makeClient: () => t.client })
+		Object.assign(b2, { linear: t.linear, origin: ORIGIN, self: t.bridge.self, kick: () => {} })
+		t.linear.commentsSince = async () => [
+			{ id: root.id, body: root.body, createdAt: new Date().toISOString(), parent: null, issue: { id: ISSUE.id }, user: {} },
+			{ id: 'L-reply', body: 'from Linear', createdAt: new Date().toISOString(), parent: { id: root.id }, issue: { id: ISSUE.id }, user: { name: 'Alice', email: 'alice@x.test' } },
+		]
+		await b2.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await b2.syncBoards() // second pass: the board is open, so reading Linear may start
+		await b2.guard('linear', () => b2.pollLinear())
+		for (let i = 0; i < 3; i++) await b2.guard('drain', () => b2.drain())
+		assert.equal(t.linear.comments.length, 1, 'nothing re-posted to Linear')
+		assert.equal(t.client.byType('comment').length, 2, 'nothing duplicated on the board')
+	})
+})
+
+describe('linking by pasting a board link', () => {
+	const pasted = (by) => ({ source: `comment:${by}`, commentId: `c-${by}`, text: `${ORIGIN}/f/${BOARD}`, at: '2026-01-01T00:00:00Z', by, issue: ISSUE })
+
+	it('links an open board', async () => {
+		const t = setup({ boardName: 'Design review' })
+		t.linear.links = [pasted('bob@x.test')]
+		await t.bridge.scanBoardLinks()
+		await t.bridge.syncBoards()
+		assert.equal(t.store.board(BOARD).issue_id, ISSUE.id)
+	})
+
+	it('won’t link an invite-only board for someone who can’t open it', async () => {
+		const t = setup({ boardName: 'Secret', everyone: 'none', access: [{ userId: 'dev:alice@x.test', role: 'owner' }] })
+		t.linear.links = [pasted('mallory@x.test')]
+		await t.bridge.scanBoardLinks()
+		await t.bridge.syncBoards()
+		assert.equal(t.store.board(BOARD)?.issue_id ?? null, null)
+	})
+
+	it('does link an invite-only board for someone who can open it', async () => {
+		const t = setup({ boardName: 'Secret', everyone: 'none', access: [{ userId: 'dev:alice@x.test', role: 'owner' }] })
+		t.linear.links = [pasted('alice@x.test')]
+		await t.bridge.scanBoardLinks()
+		await t.bridge.syncBoards()
+		assert.equal(t.store.board(BOARD).issue_id, ISSUE.id)
+	})
+})
+
+describe('health', () => {
+	it('is fine when everything is working', async () => {
+		const t = setup()
+		await t.bridge.guard('linear', async () => {})
+		await t.bridge.guard('links', async () => {})
+		await t.bridge.guard('boards', async () => {})
+		assert.equal(t.bridge.health().ok, true)
+	})
+
+	it('reports Linear being unreachable for more than a few minutes', async () => {
+		const t = setup()
+		await t.bridge.guard('linear', async () => {})
+		t.tick(4 * 60_000)
+		await t.bridge.guard('linear', async () => {
+			throw new Error('ECONNREFUSED')
+		})
+		const h = t.bridge.health()
+		assert.equal(h.ok, false)
+		assert.match(h.problems.map((p) => p.message).join(), /check Linear for new comments.*ECONNREFUSED/)
+	})
+
+	it('reports a comment waiting more than 10 minutes', async () => {
+		const t = setup()
+		for (const job of ['linear', 'links', 'boards']) await t.bridge.guard(job, async () => {})
+		t.store.addComment({ tldraw_id: 'comment:x', linear_id: 'L', thread_id: 't', board_id: BOARD, direction: 'to_linear', payload: {}, created_at: 1 })
+		t.store.db.prepare('UPDATE comments SET queued_at = ?').run(Date.now() - 11 * 60_000)
+		assert.match(t.bridge.health().problems.map((p) => p.message).join(), /waiting to sync/)
+	})
+
+	it('keeps public messages free of names', async () => {
+		const t = setup({ boardName: 'ENG-1 Secret plans' })
+		t.bridge.boardDownSince.set(BOARD, Date.now() - 5 * 60_000)
+		await t.bridge.syncBoards().catch(() => {})
+		t.store.upsertBoard({ board_id: BOARD, name: 'ENG-1 Secret plans', issue_key: 'ENG-1', issue_id: ISSUE.id })
+		const h = t.bridge.health()
+		assert.ok(!JSON.stringify(h.problems.map((p) => p.public)).includes('Secret'))
+	})
+})

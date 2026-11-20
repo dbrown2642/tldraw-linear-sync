@@ -1,0 +1,15 @@
+{
+	// Type-check the plain JavaScript (no build step: tldraw office loads src/bridge-hooks.mjs as-is).
+	"compilerOptions": {
+		"allowJs": true,
+		"checkJs": true,
+		"noEmit": true,
+		"target": "ES2023",
+		"module": "NodeNext",
+		"moduleResolution": "NodeNext",
+		"types": ["node"],
+		"strict": false,
+		"skipLibCheck": true
+	},
+	"include": ["src/**/*.mjs"]
+}

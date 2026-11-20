@@ -1,12 +1,17 @@
 // Minimal client for tldraw office's live-sync WebSocket (protocol v8).
 // Written from the wire format only; uses no tldraw-licensed packages.
 // Holds a plain map of records and applies the server's diffs to it.
+//
+// Failure rules: nothing here throws into the event loop. Problems become a rejected promise
+// (connect, put) or an 'error' event followed by closing the socket; the bridge reconnects.
 import { randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import WebSocket from 'ws'
 
 const PROTOCOL_VERSION = 8
-const PING_MS = 5000 // the server drops sessions idle for 20s
+const PING_MS = 5_000 // the server drops sessions idle for 20 s
+const CONNECT_TIMEOUT_MS = 15_000
+const PUT_TIMEOUT_MS = 15_000
 const CHUNK_RE = /^(\d+)_(.*)$/s
 
 export const randomId = () => randomBytes(16).toString('base64url').slice(0, 21)
@@ -38,29 +43,72 @@ export function applyObjectDiff(obj, diff) {
 }
 
 /**
- * Events: 'connected' (serverClock), 'records' (changes: {put: rec[], removed: id[]}, source),
- *         'push_result' (msg), 'error' (err), 'close' (code, reason)
+ * Events: 'records' ({ put, removed }, source), 'error' (Error), 'close' (code, reason).
+ * `source` is 'connect' | 'remote' | 'self' | 'rebase'.
  */
 export class SyncClient extends EventEmitter {
-	constructor({ origin, boardId, schema, headers = {}, storeId = randomId() }) {
+	/**
+	 * @param {{ origin: string, boardId: string, schema: object, headers?: Record<string, string>,
+	 *   storeId?: string, putTimeoutMs?: number, connectTimeoutMs?: number }} options
+	 */
+	constructor({ origin, boardId, schema, headers = {}, storeId = randomId(), putTimeoutMs = PUT_TIMEOUT_MS, connectTimeoutMs = CONNECT_TIMEOUT_MS }) {
 		super()
-		Object.assign(this, { origin, boardId, schema, headers, storeId })
+		this.origin = origin
+		this.boardId = boardId
+		this.schema = schema
+		this.headers = headers
+		this.storeId = storeId
+		this.putTimeoutMs = putTimeoutMs
+		this.connectTimeoutMs = connectTimeoutMs
+		/** @type {Map<string, any>} */
 		this.records = new Map()
 		this.serverClock = -1
 		this.clientClock = 0
-		this.pending = new Map() // clientClock -> {resolve, reject, diff}
+		/** @type {Map<number, { resolve: (v: any) => void, reject: (e: Error) => void, diff: object, timer: NodeJS.Timeout }>} */
+		this.pending = new Map()
+		/** @type {string[] | null} */
 		this.chunks = null
+		this.connected = false
+		/** @type {WebSocket | null} */
+		this.ws = null
+		/** @type {NodeJS.Timeout | undefined} */
+		this.pinger = undefined
 	}
 
+	get isOpen() {
+		return this.connected && this.ws?.readyState === WebSocket.OPEN
+	}
+
+	/** Resolves with the server's connect message; rejects on refusal, error or timeout. */
 	connect() {
 		const url = new URL(`/connect/${this.boardId}`, this.origin.replace(/^http/, 'ws'))
 		url.searchParams.set('sessionId', `bridge-${randomId()}`)
 		url.searchParams.set('storeId', this.storeId)
-		this.ws = new WebSocket(url, { headers: this.headers })
+		const ws = new WebSocket(url, { headers: this.headers })
+		this.ws = ws
 		return new Promise((resolve, reject) => {
-			this.ws.once('unexpected-response', (_req, res) => reject(new Error(`HTTP ${res.statusCode} on connect`)))
-			this.ws.once('error', reject)
-			this.ws.on('open', () => {
+			let settled = false
+			const fail = (err) => {
+				if (settled) return
+				settled = true
+				clearTimeout(timer)
+				reject(err)
+				ws.terminate()
+			}
+			const timer = setTimeout(() => fail(new Error('timed out connecting')), this.connectTimeoutMs)
+			this.onConnected = (msg) => {
+				if (settled) return
+				settled = true
+				clearTimeout(timer)
+				resolve(msg)
+			}
+			this.onConnectFailed = fail
+			ws.on('unexpected-response', (_req, res) => fail(new Error(`HTTP ${res.statusCode} on connect`)))
+			ws.on('error', (err) => {
+				if (!settled) return fail(err)
+				this.fault(err)
+			})
+			ws.on('open', () => {
 				this.send({
 					type: 'connect',
 					connectRequestId: randomId(),
@@ -69,14 +117,32 @@ export class SyncClient extends EventEmitter {
 					schema: this.schema,
 				})
 			})
-			this.ws.on('message', (raw) => this.onRaw(String(raw), resolve, reject))
-			this.ws.on('close', (code, reason) => {
+			ws.on('message', (raw) => {
+				try {
+					this.onRaw(String(raw))
+				} catch (err) {
+					if (!settled) fail(err)
+					else this.fault(new Error(`couldn't read a message from the board: ${err.message}`))
+				}
+			})
+			ws.on('close', (code, reason) => {
+				this.connected = false
 				clearInterval(this.pinger)
-				for (const p of this.pending.values()) p.reject(new Error(`socket closed (${code})`))
+				for (const p of this.pending.values()) {
+					clearTimeout(p.timer)
+					p.reject(new Error(`connection closed (${code})`))
+				}
 				this.pending.clear()
+				fail(new Error(`connection closed (${code}) before it was ready`))
 				this.emit('close', code, String(reason))
 			})
 		})
+	}
+
+	/** Report a problem and drop the connection; the owner reconnects. */
+	fault(err) {
+		if (this.listenerCount('error')) this.emit('error', err)
+		this.ws?.terminate()
 	}
 
 	close() {
@@ -84,36 +150,34 @@ export class SyncClient extends EventEmitter {
 	}
 
 	send(msg) {
-		this.ws.send(JSON.stringify(msg))
+		this.ws?.send(JSON.stringify(msg))
 	}
 
-	onRaw(text, resolveConnect, rejectConnect) {
+	onRaw(text) {
 		// Reassemble chunked messages ("<remaining>_<data>").
 		if (!text.startsWith('{')) {
 			const m = CHUNK_RE.exec(text)
-			if (!m) return this.emit('error', new Error('bad chunk'))
-			const remaining = Number(m[1])
+			if (!m) throw new Error('bad message chunk')
 			this.chunks = this.chunks ?? []
 			this.chunks.push(m[2])
-			if (remaining > 0) return
+			if (Number(m[1]) > 0) return
 			text = this.chunks.join('')
 			this.chunks = null
 		}
 		const msg = JSON.parse(text)
 		switch (msg.type) {
 			case 'connect':
-				this.objectAccess = msg.objectAccess
-				this.isReadonly = msg.isReadonly
 				if (msg.hydrationType === 'wipe_all') this.records.clear()
 				this.applyNetworkDiff(msg.diff, 'connect')
 				this.serverClock = msg.serverClock
+				this.connected = true
 				clearInterval(this.pinger)
-				this.pinger = setInterval(() => this.ws.readyState === WebSocket.OPEN && this.send({ type: 'ping' }), PING_MS)
-				this.emit('connected', msg)
-				resolveConnect(msg)
+				this.pinger = setInterval(() => this.isOpen && this.send({ type: 'ping' }), PING_MS)
+				this.onConnected?.(msg)
 				break
 			case 'incompatibility_error':
-				rejectConnect(new Error(`incompatibility_error: ${msg.reason}`))
+				if (this.connected) this.fault(new Error(`board refused the bridge: ${msg.reason}`))
+				else this.onConnectFailed?.(new Error(`board refused the bridge: ${msg.reason}`))
 				break
 			case 'data':
 				for (const d of msg.data) this.onData(d)
@@ -124,8 +188,6 @@ export class SyncClient extends EventEmitter {
 				break
 			case 'pong':
 				break
-			default:
-				this.emit('unknown', msg)
 		}
 	}
 
@@ -136,10 +198,10 @@ export class SyncClient extends EventEmitter {
 		} else if (d.type === 'push_result') {
 			const p = this.pending.get(d.clientClock)
 			this.pending.delete(d.clientClock)
+			if (p) clearTimeout(p.timer)
 			if (d.action === 'commit') this.applyNetworkDiff(p?.diff ?? {}, 'self')
 			else if (d.action?.rebaseWithDiff) this.applyNetworkDiff(d.action.rebaseWithDiff, 'rebase')
 			this.serverClock = d.serverClock
-			this.emit('push_result', d)
 			p?.resolve(d)
 		}
 	}
@@ -163,12 +225,22 @@ export class SyncClient extends EventEmitter {
 		if (put.length || removed.length) this.emit('records', { put, removed }, source)
 	}
 
-	/** Push full records. Resolves with the push_result ({action: 'commit'|'discard'|{rebaseWithDiff}}). */
+	/**
+	 * Push full records. Resolves with the push_result ({action: 'commit'|'discard'|{rebaseWithDiff}}).
+	 * Rejects at once if the connection isn't open, and after a timeout if the server never answers
+	 * (then the connection is dropped, since it's evidently broken).
+	 */
 	put(records) {
+		if (!this.isOpen) return Promise.reject(new Error('board connection is not open'))
 		const diff = Object.fromEntries(records.map((r) => [r.id, ['put', r]]))
 		const clientClock = this.clientClock++
 		return new Promise((resolve, reject) => {
-			this.pending.set(clientClock, { resolve, reject, diff })
+			const timer = setTimeout(() => {
+				this.pending.delete(clientClock)
+				reject(new Error('the board didn’t answer in time'))
+				this.fault(new Error('the board stopped answering; reconnecting'))
+			}, this.putTimeoutMs)
+			this.pending.set(clientClock, { resolve, reject, diff, timer })
 			this.send({ type: 'push', clientClock, diff })
 		})
 	}

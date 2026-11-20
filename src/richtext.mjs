@@ -55,6 +55,10 @@ export const toPlainText = (doc) => toMarkdown(doc, { mention: (a) => `@${a.labe
  * Linear markdown -> TipTap doc. `resolveMention(token)` gets a profile URL or "@handle" and
  * returns `{ id, label }` for a tldraw mention, `{ text }` for plain text, or null to leave it.
  */
+/**
+ * @param {string} md
+ * @param {{ resolveMention?: (token: string) => ({ id: string, label: string } | { text: string } | null) }} [options]
+ */
 export function fromMarkdown(md, { resolveMention = () => null } = {}) {
 	const MENTION = /\[([^\]]*)\]\((https:\/\/linear\.app\/[^/\s)]+\/profiles\/[^\s)]+)\)|(https:\/\/linear\.app\/[^/\s)]+\/profiles\/[^\s)]+)|(?<![\w@])@([\w.-]+)/g
 	const inline = (line) => {
@@ -65,7 +69,7 @@ export function fromMarkdown(md, { resolveMention = () => null } = {}) {
 			const resolved = resolveMention(token)
 			if (!resolved) continue
 			if (m.index > last) out.push(...plain(line.slice(last, m.index)))
-			if (resolved.id) out.push({ type: 'mention', attrs: { id: resolved.id, label: resolved.label, mentionSuggestionChar: '@' } })
+			if ('id' in resolved) out.push({ type: 'mention', attrs: { id: resolved.id, label: resolved.label, mentionSuggestionChar: '@' } })
 			else out.push(...plain(resolved.text))
 			last = m.index + m[0].length
 		}

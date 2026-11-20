@@ -1,0 +1,53 @@
+name: checks
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '17 6 * * *' # daily: catches Linear API changes and new tldraw office releases
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '22.18.0', cache: npm }
+      - run: npm ci
+      - name: Type check
+        run: npm run typecheck
+      - name: Unit, fault and scenario tests
+        run: npm test
+      - name: Queries still valid against Linear's current schema
+        run: |
+          curl -fsSL -o /tmp/linear-schema.graphql https://raw.githubusercontent.com/linear/linear/master/packages/sdk/src/schema.graphql
+          LINEAR_SCHEMA=/tmp/linear-schema.graphql node --no-warnings --test --test-name-pattern='Linear queries' test/unit.test.mjs
+      - name: End-to-end against the pinned tldraw office and a fake Linear
+        run: |
+          dev/fetch-office.sh
+          npx playwright install --with-deps chromium
+          MOCK_LINEAR=1 dev/up.sh > up.log 2>&1 &
+          for i in $(seq 1 30); do curl -fs localhost:3333/healthz && break; sleep 1; done
+          sleep 3
+          set -a; . ./.env; set +a
+          node dev/e2e.mjs | tee e2e.log
+          ! grep -q '^FAIL' e2e.log
+      - if: failure()
+        run: cat up.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: screenshots, path: captures/shots/e2e-*.png, if-no-files-found: ignore }
+
+  tldraw-release:
+    # Not a failure of ours, but someone should know: a newer tldraw office is out, and the
+    # upgrade checklist (docs/runbook.md) should be run before the server takes it.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          pinned=$(node -p "require('./office-server.lock.json').version")
+          latest=$(curl -fsSL https://api.github.com/repos/tldraw/tldraw-office/releases | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const r=JSON.parse(s).find(r=>/^server-v/.test(r.tag_name)&&r.assets.some(a=>a.name==='office-server.js'));console.log(r.tag_name.slice('server-v'.length))})")
+          echo "pinned $pinned, latest $latest"
+          if [ "$pinned" != "$latest" ]; then echo "::warning::tldraw office $latest is out (pinned: $pinned). Run the upgrade checklist."; exit 1; fi

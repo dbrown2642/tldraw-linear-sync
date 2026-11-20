@@ -6,7 +6,11 @@
     "node": ">=22.13"
   },
   "devDependencies": {
-    "playwright": "^1.65.1"
+    "@types/node": "^22.20.5",
+    "@types/ws": "^8.18.2",
+    "graphql": "^16.15.0",
+    "playwright": "^1.65.1",
+    "typescript": "^5.9.3"
   },
   "dependencies": {
     "ws": "^8.23.0"
@@ -15,6 +19,11 @@
     "start": "dev/up.sh",
     "start:mock": "MOCK_LINEAR=1 dev/up.sh",
     "bridge": "node --no-warnings src/main.mjs",
-    "test:e2e": "node dev/e2e.mjs"
+    "test": "node --no-warnings --test --test-timeout=20000 test/*.test.mjs",
+    "typecheck": "tsc -p .",
+    "check": "npm run typecheck && npm test",
+    "test:e2e": "node dev/e2e.mjs",
+    "fetch-office": "dev/fetch-office.sh",
+    "update-linear-schema": "curl -fsSL -o test/fixtures/linear-schema.graphql https://raw.githubusercontent.com/linear/linear/master/packages/sdk/src/schema.graphql"
   }
 }
