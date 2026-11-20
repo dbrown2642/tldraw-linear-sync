@@ -10,5 +10,11 @@
   },
   "dependencies": {
     "ws": "^8.23.0"
+  },
+  "scripts": {
+    "start": "dev/up.sh",
+    "start:mock": "MOCK_LINEAR=1 dev/up.sh",
+    "bridge": "node --no-warnings src/main.mjs",
+    "test:e2e": "node dev/e2e.mjs"
   }
 }

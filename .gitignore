@@ -6,3 +6,4 @@ office-data/
 captures/raw/
 .env
 *.local.*
+bridge-data/

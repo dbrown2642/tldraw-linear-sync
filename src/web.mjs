@@ -1,0 +1,200 @@
+// The settings page, shown at <tldraw office>/linear. tldraw office's sign-in module proxies it
+// here and passes the signed-in person in `x-office-person`; only that proxy can reach it.
+import { timingSafeEqual } from 'node:crypto'
+import { createServer } from 'node:http'
+
+const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
+const ago = (ms) => {
+	const s = Math.round((Date.now() - ms) / 1000)
+	if (s < 60) return 'just now'
+	if (s < 3600) return `${Math.round(s / 60)} min ago`
+	if (s < 86400) return `${Math.round(s / 3600)} h ago`
+	return new Date(ms).toLocaleDateString()
+}
+
+export function startWeb({ bridge, port, secret }) {
+	const secretBuf = Buffer.from(secret)
+	const trusted = (req) => {
+		const got = Buffer.from(String(req.headers['x-bridge-secret'] ?? ''))
+		return got.length === secretBuf.length && timingSafeEqual(got, secretBuf)
+	}
+	const server = createServer(async (req, res) => {
+		const send = (status, html) => {
+			res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+			res.end(html)
+		}
+		const back = (notice) => {
+			res.writeHead(303, { location: `/linear${notice ? `?notice=${encodeURIComponent(notice)}` : ''}` })
+			res.end()
+		}
+		if (!trusted(req)) return send(403, 'forbidden')
+		let person
+		try {
+			person = JSON.parse(req.headers['x-office-person'])
+		} catch {
+			return send(403, 'forbidden')
+		}
+		const url = new URL(req.url, 'http://bridge')
+		try {
+			if (req.method === 'GET' && url.pathname === '/linear') {
+				return send(200, page(bridge.status(), person, url.searchParams.get('notice'), url.searchParams.get('error')))
+			}
+			if (req.method === 'POST') {
+				const form = new URLSearchParams(await readBody(req))
+				const account = bridge.store.getJson('linear_account')
+				const mayChange = !account || account.connectedBy?.id === person.id
+				if (url.pathname === '/linear/connect') {
+					if (!mayChange) return back(`Only ${account.connectedBy.name} can change the Linear connection.`)
+					const key = form.get('apiKey') ?? ''
+					if (!key.trim()) return back('Paste a Linear API key first.')
+					try {
+						await bridge.connectLinear(key, person)
+					} catch (e) {
+						res.writeHead(303, { location: `/linear?error=${encodeURIComponent(`Linear didn't accept that key: ${e.message}`)}` })
+						return res.end()
+					}
+					return back('Connected. Put a ticket ID in a board’s name to link it.')
+				}
+				if (url.pathname === '/linear/disconnect') {
+					if (!mayChange) return back(`Only ${account.connectedBy.name} can change the Linear connection.`)
+					bridge.disconnectLinear(person)
+					return back('Disconnected. Nothing syncs until someone connects again.')
+				}
+				if (url.pathname === '/linear/retry') {
+					bridge.store.retryNow()
+					bridge.kick()
+					return back('Retrying now.')
+				}
+			}
+			send(404, 'not found')
+		} catch (e) {
+			bridge.store.log('error', `settings page: ${e.message}`)
+			send(500, 'Something went wrong. Check the bridge log.')
+		}
+	})
+	server.listen(port, '127.0.0.1')
+	return server
+}
+
+const readBody = (req) =>
+	new Promise((resolve, reject) => {
+		let s = ''
+		req.on('data', (d) => {
+			s += d
+			if (s.length > 64 * 1024) req.destroy()
+		})
+		req.on('end', () => resolve(s))
+		req.on('error', reject)
+	})
+
+function page(st, person, notice, error) {
+	const a = st.account
+	const linked = st.boards.filter((b) => b.issue_id)
+	const broken = st.boards.filter((b) => b.link_error)
+	const keys = (a?.teams ?? []).map((t) => t.key)
+	const example = `${keys[0] ?? 'ENG'}-123`
+	const mayChange = !a || a.connectedBy?.id === person.id
+	const pending = st.counts.filter((c) => c.status === 'pending').reduce((n, c) => n + c.n, 0)
+	const synced = st.counts.filter((c) => c.status === 'done').reduce((n, c) => n + c.n, 0)
+
+	const connectForm = `
+		<form method="post" action="/linear/connect" class="connect">
+			<ol>
+				<li>In Linear, open <a href="https://linear.app/settings/account/security" target="_blank" rel="noopener">Settings → Security &amp; access</a> and create a <b>personal API key</b>. Give it full access (the bridge reads tickets and writes comments).</li>
+				<li>Paste it here:</li>
+			</ol>
+			<div class="row"><input name="apiKey" type="password" placeholder="lin_api_…" autocomplete="off" required><button>Connect</button></div>
+			<p class="muted">Comments the bridge copies into Linear are posted with this key, and say who wrote them on the board. The key stays on this server.</p>
+		</form>`
+
+	const body = !st.connected
+		? `<section class="card">
+				<h2>Connect Linear</h2>
+				<p>Comments on boards will show up on the matching Linear ticket, with @mentions and notifications. Replies in Linear come back to the board.</p>
+				${connectForm}
+			</section>`
+		: `<section class="card">
+				<div class="split">
+					<div>
+						<h2>Connected to ${esc(a.viewer.organization.name)}</h2>
+						<p class="muted">Posting as ${esc(a.viewer.name)} · set up by ${esc(a.connectedBy?.name ?? 'someone')}</p>
+					</div>
+					${mayChange ? `<form method="post" action="/linear/disconnect" onsubmit="return confirm('Stop syncing comments with Linear?')"><button class="quiet">Disconnect</button></form>` : ''}
+				</div>
+				<div class="stats">
+					<div><b>${linked.length}</b><span>linked boards</span></div>
+					<div><b>${synced}</b><span>comments synced</span></div>
+					<div><b>${pending}</b><span>waiting</span></div>
+				</div>
+			</section>
+
+			<section class="card">
+				<h2>How to link a board</h2>
+				<p>Put a ticket ID in the board’s name, like <code>${esc(example)} Ingestion flow</code>. From then on, every new comment thread on that board goes to that ticket, and replies sync both ways.</p>
+				<p class="muted">Rename the board to a different ID and new threads go to the new ticket; threads already synced stay where they are. Boards without an ID don’t sync. Teams: ${keys.map((k) => `<code>${esc(k)}</code>`).join(' ') || 'none found'}.</p>
+			</section>
+
+			<section class="card">
+				<h2>Linked boards</h2>
+				${
+					linked.length
+						? `<table><thead><tr><th>Board</th><th>Ticket</th><th>Threads</th></tr></thead><tbody>${linked
+								.map(
+									(b) => `<tr>
+										<td><a href="${esc(st.origin)}/f/${esc(b.board_id)}">${esc(b.name)}</a></td>
+										<td><a href="${esc(b.issue_url)}" target="_blank" rel="noopener">${esc(b.issue_key)}</a> <span class="muted">${esc(b.issue_title)}</span></td>
+										<td>${b.threads}${b.live ? '' : ' <span class="warn" title="The bridge isn’t connected to this board right now">●</span>'}</td>
+									</tr>`
+								)
+								.join('')}</tbody></table>`
+						: `<p class="muted">No boards have a ticket ID in their name yet.</p>`
+				}
+				${broken.length ? `<h3>Couldn’t link</h3><ul>${broken.map((b) => `<li><a href="${esc(st.origin)}/f/${esc(b.board_id)}">${esc(b.name)}</a>: ${esc(b.link_error)}</li>`).join('')}</ul>` : ''}
+			</section>
+
+			${
+				st.stuck.length
+					? `<section class="card problem">
+						<div class="split"><h2>Comments that haven’t synced yet</h2><form method="post" action="/linear/retry"><button>Retry now</button></form></div>
+						<p class="muted">They’ll keep retrying on their own. Nothing is dropped.</p>
+						<ul>${st.stuck.map((r) => `<li>${r.direction === 'to_linear' ? 'Board → Linear' : 'Linear → board'}: “${esc(r.preview)}” <span class="muted">(${esc(r.error)})</span></li>`).join('')}</ul>
+					</section>`
+					: ''
+			}
+
+			<section class="card">
+				<h2>Recent activity</h2>
+				${st.events.length ? `<ul class="log">${st.events.map((e) => `<li class="${esc(e.level)}"><span class="muted">${ago(e.at)}</span> ${esc(e.message)}</li>`).join('')}</ul>` : '<p class="muted">Nothing yet.</p>'}
+			</section>`
+
+	return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Linear · tldraw office</title>
+<style>
+:root { --bg:#f7f7f8; --card:#fff; --text:#1d1d1f; --muted:#6b6b73; --line:#e6e6ea; --accent:#5e6ad2; --warn:#b54708; --bad:#b42318; }
+@media (prefers-color-scheme: dark) { :root { --bg:#141416; --card:#1e1e21; --text:#ececef; --muted:#9a9aa3; --line:#2e2e33; --accent:#8b93ff; --warn:#f5a524; --bad:#ff6b5e; } }
+* { box-sizing:border-box } body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,-apple-system,sans-serif }
+main { max-width:760px; margin:0 auto; padding:32px 16px 64px }
+header { display:flex; align-items:center; justify-content:space-between; margin-bottom:20px }
+header h1 { font-size:22px; margin:0 } header a { color:var(--muted); text-decoration:none; font-size:14px }
+.card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:20px 22px; margin-bottom:16px }
+.card h2 { font-size:16px; margin:0 0 8px } .card h3 { font-size:14px; margin:16px 0 4px }
+.muted { color:var(--muted); font-size:13px } a { color:var(--accent) } code { background:var(--bg); border:1px solid var(--line); border-radius:4px; padding:0 4px; font-size:13px }
+.split { display:flex; justify-content:space-between; align-items:flex-start; gap:12px }
+.row { display:flex; gap:8px; margin:8px 0 } input { flex:1; min-width:0; padding:9px 11px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--text); font:inherit }
+button { padding:9px 16px; border:0; border-radius:8px; background:var(--accent); color:#fff; font:inherit; font-weight:500; cursor:pointer }
+button.quiet { background:transparent; color:var(--muted); border:1px solid var(--line) }
+ol { padding-left:20px } .stats { display:flex; gap:28px; margin-top:14px } .stats b { display:block; font-size:22px } .stats span { color:var(--muted); font-size:13px }
+table { width:100%; border-collapse:collapse; font-size:14px } th { text-align:left; color:var(--muted); font-weight:500; font-size:13px } th,td { padding:8px 6px; border-bottom:1px solid var(--line); vertical-align:top }
+.notice { background:color-mix(in srgb, var(--accent) 12%, var(--card)); border-color:color-mix(in srgb, var(--accent) 35%, var(--line)) }
+.problem, .error { border-color:color-mix(in srgb, var(--bad) 45%, var(--line)) } .warn { color:var(--warn) }
+.log { list-style:none; padding:0; margin:0; font-size:14px } .log li { padding:4px 0 } .log .error { color:var(--bad) } .log .warn { color:var(--warn) }
+@media (max-width:560px) { .stats { gap:18px } td .muted { display:block } }
+</style></head>
+<body><main>
+<header><h1>Linear</h1><a href="/">← Back to files</a></header>
+${notice ? `<section class="card notice">${esc(notice)}</section>` : ''}
+${error ? `<section class="card error">${esc(error)}</section>` : ''}
+${body}
+</main></body></html>`
+}

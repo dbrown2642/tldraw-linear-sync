@@ -1,0 +1,34 @@
+// Start the bridge: `node src/main.mjs`. Settings come from the environment (see .env.example).
+import { Bridge } from './bridge.mjs'
+import { Office } from './office.mjs'
+import { openStore } from './store.mjs'
+import { startWeb } from './web.mjs'
+
+const env = process.env
+if (!env.BRIDGE_SECRET) {
+	console.error('BRIDGE_SECRET is not set. It must match the one tldraw office’s sign-in module uses.')
+	process.exit(1)
+}
+const store = openStore(env.BRIDGE_DB ?? 'bridge-data/bridge.sqlite')
+const office = new Office({ origin: env.OFFICE_URL ?? 'http://127.0.0.1:3333', secret: env.BRIDGE_SECRET })
+const bridge = new Bridge({ store, office })
+const port = Number(env.BRIDGE_PORT ?? 3334)
+startWeb({ bridge, port, secret: env.BRIDGE_SECRET })
+
+// tldraw office may still be starting; keep trying.
+for (let wait = 1000; ; wait = Math.min(wait * 2, 30_000)) {
+	try {
+		await bridge.start()
+		break
+	} catch (e) {
+		console.error(`[bridge] waiting for tldraw office (${e.message})`)
+		await new Promise((r) => setTimeout(r, wait))
+	}
+}
+console.log(`[bridge] running. Settings page: ${bridge.origin}/linear`)
+const shutdown = () => {
+	bridge.stop()
+	process.exit(0)
+}
+process.on('SIGINT', shutdown)
+process.on('SIGTERM', shutdown)
