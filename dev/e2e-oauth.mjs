@@ -55,7 +55,7 @@ await page.click('text=Connect Linear')
 const authorize = new URL(page.url())
 check(authorize.searchParams.get('actor') === 'app' && authorize.searchParams.get('scope') === 'read,comments:create,issues:create', 'connecting asks for the app actor and the least scopes')
 await page.click('text=Approve as Alice Test')
-await page.waitForURL(/\/linear\?notice=/)
+await page.waitForURL(/\/linear\?m=/)
 check(await page.isVisible('dd:has-text("Linear app")'), 'connected as the Linear app')
 const firstTokens = savedTokens()
 

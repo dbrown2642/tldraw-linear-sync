@@ -81,6 +81,9 @@ jobs:
           curl -sk -o /dev/null -w '%{redirect_url}\n' https://localhost/login | grep -q '^https://linear.app/oauth/authorize'
           sudo test "$(sudo stat -c %a /etc/tldraw-office.env)" = 640
           sudo grep -q '"linear:admin@example.test"' /var/lib/tldraw-office/office-server.json
+          test "$(stat -c %U /var/lib/tldraw-linear-bridge)" = tldraw-bridge
+          ! sudo -u tldraw test -r /var/lib/tldraw-linear-bridge/bridge.sqlite   # office user can't read Linear credentials
+          test "$(head -c 1000000 /dev/zero | curl -sk -o /dev/null -w '%{http_code}' -X POST --data-binary @- https://localhost/linear/webhook)" = 413   # public endpoint: body size capped
       - name: Backup
         run: |
           sudo /opt/tldraw-linear-bridge/deploy/backup.sh

@@ -1,6 +1,6 @@
 // @ts-check
 // Dev sign-in module. NOT for production: anyone on this machine can sign in as a test person.
-// Production swaps the /login part for Microsoft Entra and keeps the bridge hooks.
+// Production uses deploy/auth.mjs (Sign in with Linear) with the same bridge hooks.
 import { bridgeHooks } from './bridge-hooks.mjs'
 
 const PROVIDER = 'dev'

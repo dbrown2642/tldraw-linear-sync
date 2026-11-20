@@ -348,6 +348,36 @@ describe('linking by pasting a board link', () => {
 })
 
 describe('health', () => {
+	it('a skipped poll does not hide an earlier failure', async () => {
+		const t = setup()
+		const e = Object.assign(new Error('revoked'), { isAuth: true })
+		await t.bridge.guard('linear', async () => {
+			throw e
+		})
+		await t.bridge.guard('linear', async () => t.bridge.pollLinear()) // skipped: boards not ready yet
+		assert.match(t.bridge.health().problems.map((p) => p.message).join(), /rejected the credentials/)
+	})
+
+	it('ignores webhooks for comments on issues the bridge does not sync', async () => {
+		const t = setup()
+		t.bridge.boardsReadyAt = Date.now()
+		let fetched = 0
+		t.linear.comment = async () => (fetched++, null)
+		await t.bridge.onWebhook({ type: 'Comment', action: 'create', data: { id: 'c1', issueId: 'some-other-issue' } })
+		assert.equal(fetched, 0)
+		t.store.upsertBoard({ board_id: BOARD, name: 'x', issue_id: ISSUE.id, linked_at: 0 })
+		await t.bridge.onWebhook({ type: 'Comment', action: 'create', data: { id: 'c2', issueId: ISSUE.id } })
+		assert.equal(fetched, 1)
+	})
+
+	it('an old connection finishing a token refresh does not overwrite the current one', () => {
+		const t = setup()
+		const old = t.bridge.appCredential({ accessToken: 'a1', refreshToken: 'r1', expiresAt: 0, scope: '' })
+		t.store.setJson('linear_oauth', { accessToken: 'b1', refreshToken: 'NEW-CONNECTION', expiresAt: 0, scope: '' })
+		old.onRefresh({ accessToken: 'a2', refreshToken: 'r2', expiresAt: 0, scope: '' })
+		assert.equal(t.store.getJson('linear_oauth').refreshToken, 'NEW-CONNECTION')
+	})
+
 	it('is fine when everything is working', async () => {
 		const t = setup()
 		await t.bridge.guard('linear', async () => {})

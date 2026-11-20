@@ -29,14 +29,19 @@ export function pkce() {
  * means signing in again.
  */
 export class PendingAuth {
-	constructor(ttlMs = 10 * 60_000) {
+	constructor(ttlMs = 10 * 60_000, max = 1000) {
 		this.ttlMs = ttlMs
+		this.max = max
 		this.map = new Map()
 	}
 	/** @returns {{ state: string, verifier: string, challenge: string }} */
 	start(data) {
 		const now = Date.now()
-		for (const [k, v] of this.map) if (v.expires < now) this.map.delete(k)
+		// Bounded: anyone can start a sign-in. Oldest entries go first (Map keeps insertion order).
+		for (const [k, v] of this.map) {
+			if (v.expires >= now && this.map.size < this.max) break
+			this.map.delete(k)
+		}
 		const state = randomBytes(24).toString('base64url')
 		const { verifier, challenge } = pkce()
 		this.map.set(state, { ...data, verifier, expires: now + this.ttlMs })
@@ -69,6 +74,14 @@ export function authorizeUrl(config, { redirectUri, scope, state, challenge, act
 
 /** @typedef {{ accessToken: string, refreshToken: string | null, expiresAt: number, scope: string }} Tokens */
 
+/** A token request Linear refused (bad, expired or revoked grant): reconnecting is required. */
+export class OAuthError extends Error {
+	constructor(message, status) {
+		super(message)
+		this.status = status
+	}
+}
+
 async function tokenRequest(config, params) {
 	let res
 	try {
@@ -83,11 +96,12 @@ async function tokenRequest(config, params) {
 	}
 	const json = await res.json().catch(() => ({}))
 	if (!res.ok || !json.access_token) {
-		throw new Error(`Linear token request failed: ${json.error_description ?? json.error ?? `HTTP ${res.status}`}`)
+		const message = `Linear token request failed: ${json.error_description ?? json.error ?? `HTTP ${res.status}`}`
+		throw res.status === 400 || res.status === 401 ? new OAuthError(message, 401) : new Error(message)
 	}
 	return /** @type {Tokens} */ ({
 		accessToken: json.access_token,
-		refreshToken: json.refresh_token ?? null,
+		refreshToken: json.refresh_token ?? params.refresh_token ?? null,
 		expiresAt: Date.now() + (Number(json.expires_in) || 86_400) * 1000,
 		scope: Array.isArray(json.scope) ? json.scope.join(' ') : String(json.scope ?? ''),
 	})

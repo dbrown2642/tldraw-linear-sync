@@ -9,7 +9,9 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-User=tldraw
+# A separate user from tldraw office: the internet-facing office process can't read the Linear
+# credentials in the bridge's database.
+User=tldraw-bridge
 WorkingDirectory=/opt/tldraw-linear-bridge
 EnvironmentFile=/etc/tldraw-office.env
 Environment=BRIDGE_DB=/var/lib/tldraw-linear-bridge/bridge.sqlite OFFICE_URL=http://127.0.0.1:3333 BRIDGE_PORT=3334
@@ -19,8 +21,23 @@ RestartSec=2
 UMask=0077
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/tldraw-linear-bridge
+ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/tldraw-linear-bridge
 
 [Install]
 WantedBy=multi-user.target

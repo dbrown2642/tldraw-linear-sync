@@ -54,8 +54,10 @@ setInterval(() => {
 		if (job.busySince && Date.now() - job.busySince > 5 * 60_000) die(`watchdog`)(new Error(`the "${name}" job has been stuck for 5 minutes`))
 	}
 }, 30_000).unref()
-const shutdown = () => {
+const shutdown = async () => {
 	bridge.stop()
+	// Linear rotates refresh tokens: let an in-flight refresh finish and save before exiting.
+	await bridge.linear?.refreshing?.catch(() => {})
 	process.exit(0)
 }
 process.on('SIGINT', shutdown)

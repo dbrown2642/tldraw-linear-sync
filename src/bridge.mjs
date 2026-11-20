@@ -123,9 +123,12 @@ export class Bridge {
 		if (['links', 'users'].includes(name) && this.linear?.quotaLow) return
 		job.busySince = this.now()
 		try {
-			await fn()
-			job.lastOk = this.now()
-			job.lastError = null
+			// A job that returns SKIPPED did no work: it neither succeeded nor failed, so it must not
+			// clear an earlier error (e.g. polling paused because the webhook delivers comments).
+			if ((await fn()) !== SKIPPED) {
+				job.lastOk = this.now()
+				job.lastError = null
+			}
 		} catch (e) {
 			const message = `${name}: ${e.message}`
 			const repeat = job.lastError?.message === e.message
@@ -152,11 +155,17 @@ export class Bridge {
 	}
 
 	appCredential(tokens) {
-		return {
+		const credential = {
 			tokens,
 			refresh: (refreshToken) => refreshTokens(this.oauth, refreshToken),
-			onRefresh: (next) => this.store.setJson('linear_oauth', next),
+			// Save only if this is still the connection in use: after a disconnect or reconnect, an
+			// old connection finishing a refresh must not overwrite the current state.
+			onRefresh: (next) => {
+				const current = this.store.getJson('linear_oauth')
+				if (current && current.refreshToken === credential.tokens.refreshToken) this.store.setJson('linear_oauth', next)
+			},
 		}
+		return credential
 	}
 
 	/** Connect with a personal API key. Throws a readable error if Linear refuses it. */
@@ -450,6 +459,7 @@ export class Bridge {
 				this.store.log('error', `A comment could not be delivered to ${where} for 24 hours and was moved to Failed. Last error: ${e.message}`)
 				return this.store.markFailed(row.tldraw_id, e.message)
 			}
+			if (e?.isAuth) (this.jobs.drain ??= {}).lastError = e
 			if (row.attempts === 0) this.store.log('warn', `Delivering a comment to ${where} failed; retrying: ${e.message}`)
 			this.store.markRetry(row.tldraw_id, e.message, row.attempts)
 		}
@@ -576,8 +586,8 @@ export class Bridge {
 		if (!this.linear) return
 		// Learn what's on the boards before taking comments from Linear, so that after losing its
 		// records (e.g. a restored backup) the bridge recognises its own posts and existing threads.
-		if (!this.boardsReadyAt && this.now() - this.startedAt < 2 * 60_000) return
-		if (this.webhookSecret && this.now() - this.lastPollAt < POLL_WITH_WEBHOOK_MS) return
+		if (!this.boardsReadyAt && this.now() - this.startedAt < 2 * 60_000) return SKIPPED
+		if (this.webhookSecret && this.now() - this.lastPollAt < POLL_WITH_WEBHOOK_MS) return SKIPPED
 		this.lastPollAt = this.now()
 		const linkedIssues = this.store.boards().filter((b) => b.issue_id).map((b) => b.issue_id)
 		const issues = [...new Set([...linkedIssues, ...this.store.issuesWithThreads()])]
@@ -587,7 +597,10 @@ export class Bridge {
 		let newest = cursor
 		for (const c of found) {
 			if (c.createdAt > newest) newest = c.createdAt
-			this.takeLinearComment(c)
+			const taken = this.takeLinearComment(c)
+			// With the webhook configured, polling should find nothing new. If it does, deliveries
+			// aren't arriving: say so (comments still sync, up to 2 minutes late).
+			if (taken && this.webhookSecret && this.now() - Date.parse(c.createdAt) > 60_000) this.webhookMissedAt = this.now()
 		}
 		this.store.set('linear_cursor', newest)
 	}
@@ -604,18 +617,23 @@ export class Bridge {
 			return
 		}
 		if (payload.type !== 'Comment' || payload.action !== 'create' || !this.linear) return
+		// Before the boards have loaded, leave it to polling (see pollLinear).
+		if (!this.boardsReadyAt) return
 		if (this.store.commentByLinear(payload.data?.id)) return // posted by the bridge
+		// Linear sends every comment in the workspace; fetch only those on issues the bridge syncs.
+		const synced = new Set([...this.store.boards().filter((b) => b.issue_id).map((b) => b.issue_id), ...this.store.issuesWithThreads()])
+		if (!synced.has(payload.data?.issueId)) return
 		const c = await this.linear.comment(payload.data.id)
 		if (c) this.takeLinearComment(c)
 	}
 
-	/** Called by polling and by the webhook. Safe to call twice. */
+	/** Called by polling and by the webhook. Safe to call twice. Returns true if it took the comment. */
 	takeLinearComment(c) {
-		if (this.store.commentByLinear(c.id)) return // ours, or already brought over
+		if (this.store.commentByLinear(c.id)) return false // ours, or already brought over
 		const created = Date.parse(c.createdAt)
 		if (c.parent) {
 			const thread = this.store.threadByRoot(c.parent.id)
-			if (!thread) return // a Linear-only thread
+			if (!thread) return false // a Linear-only thread
 			this.store.addComment({ tldraw_id: boardCommentIdFor(c.id), linear_id: c.id, thread_id: thread.thread_id, board_id: thread.board_id, direction: 'to_board', payload: { linear: c }, created_at: created })
 		} else {
 			// Several boards can share a ticket; a new thread goes to the one used most recently.
@@ -623,7 +641,7 @@ export class Bridge {
 				.boards()
 				.filter((b) => b.issue_id === c.issue?.id && b.linked_at <= created)
 				.sort((a, b) => (b.active_at ?? 0) - (a.active_at ?? 0))[0]
-			if (!board) return // posted before any board was linked to this ticket, or none is now
+			if (!board) return false // posted before any board was linked to this issue, or none is now
 			const threadId = boardThreadIdFor(c.id)
 			this.store.tx(() => {
 				this.store.addThread({ thread_id: threadId, board_id: board.board_id, issue_id: c.issue.id, root_linear_id: c.id, origin: 'linear' })
@@ -634,6 +652,7 @@ export class Bridge {
 			this.rescan(board.board_id)
 		}
 		this.kick()
+		return true
 	}
 
 	async sendToBoard(row) {
@@ -731,8 +750,12 @@ export class Bridge {
 		const add = (message, publicMessage = message) => problems.push({ message, public: publicMessage })
 		if (!this.linear) add('Linear is not connected.')
 		else {
-			const linearJob = this.jobs.linear
-			if (linearJob?.lastError?.isAuth) add('Linear rejected the credentials (revoked or expired). Reconnect Linear.', 'Linear rejected the credentials.')
+			if (['linear', 'links', 'users', 'drain'].some((j) => this.jobs[j]?.lastError?.isAuth)) {
+				add('Linear rejected the credentials (revoked, expired, or the app was uninstalled). Disconnect and connect Linear again.', 'Linear rejected the credentials.')
+			}
+			if (this.webhookMissedAt && now - this.webhookMissedAt < 3600_000) {
+				add('Polling found Linear comments that the webhook did not deliver. Check the webhook URL and signing secret in the Linear app; comments still sync, up to 2 minutes late.', 'Linear webhook deliveries are missing.')
+			}
 			const stale = (name) => {
 				const job = this.jobs[name]
 				const since = job?.lastOk ?? this.startedAt
@@ -791,6 +814,7 @@ export class Bridge {
 }
 
 const created = (c) => Date.parse(c.createdAt)
+const SKIPPED = Symbol('skipped')
 
 /** "3 min", "2 h" … for messages. */
 export function ago(t, now = Date.now()) {

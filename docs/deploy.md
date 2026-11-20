@@ -42,7 +42,7 @@ sudo DOMAIN=office.example.com LINEAR_WORKSPACE=example \
      ADMIN_EMAILS=you@example.com deploy/setup.sh
 ```
 
-`LINEAR_WORKSPACE` is the part after `linear.app/` in your workspace's URL. Only members of that workspace can sign in. `ADMIN_EMAILS` become tldraw office admins: they own every board, and only they can change the Linear connection.
+`LINEAR_WORKSPACE` is the part after `linear.app/` in your workspace's URL. Only members of that workspace can sign in; Linear guest accounts cannot. `ADMIN_EMAILS` (required) become tldraw office admins: they own every board, and only they can change the Linear connection.
 
 The script installs Node.js 22 and Caddy, the pinned tldraw office build, the bridge, systemd services, and a nightly backup. It ends by checking that each part is running. Run it again to upgrade; data and settings are kept.
 
@@ -67,11 +67,11 @@ People open `https://office.example.com` in a browser, or in the desktop app cho
 | What | Where |
 |---|---|
 | Code, pinned tldraw office build | `/opt/tldraw-linear-bridge` |
-| Settings and secrets | `/etc/tldraw-office.env` (root and the `tldraw` group only) |
+| Settings and secrets | `/etc/tldraw-office.env` (readable by root and the `tldraw` group) |
 | tldraw office data | `/var/lib/tldraw-office` |
 | Bridge data (includes Linear credentials) | `/var/lib/tldraw-linear-bridge` |
 | Nightly backups, 14 kept | `/var/backups/tldraw` |
-| Services | `tldraw-office`, `tldraw-linear-bridge`, `caddy`, `tldraw-backup.timer` |
+| Services | `tldraw-office` (user `tldraw`), `tldraw-linear-bridge` (user `tldraw-bridge`), `caddy`, `tldraw-backup.timer` |
 | Logs | `journalctl -u tldraw-office`, `journalctl -u tldraw-linear-bridge` |
 
 Operating it, and what to do when syncing stops: [runbook.md](runbook.md).

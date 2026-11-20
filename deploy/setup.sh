@@ -12,7 +12,8 @@
 # LINEAR_CLIENT_SECRET from the Linear OAuth application
 # LINEAR_WEBHOOK_SECRET  the application's webhook signing secret (optional; without it the
 #                      bridge polls Linear every 20 s instead)
-# ADMIN_EMAILS         comma-separated; server admins (own every board, manage the Linear connection)
+# ADMIN_EMAILS         comma-separated; server admins (own every board, manage the Linear connection).
+#                      Required on the first install.
 #
 # Values are saved in /etc/tldraw-office.env; on later runs, omitted values keep their saved value.
 set -euo pipefail
@@ -37,12 +38,15 @@ ADMIN_EMAILS=${ADMIN_EMAILS:-}
 for v in DOMAIN LINEAR_WORKSPACE LINEAR_CLIENT_ID LINEAR_CLIENT_SECRET; do
 	[ -n "${!v}" ] || { echo "Missing $v. See the comment at the top of this script." >&2; exit 1; }
 done
+if [ -z "$ADMIN_EMAILS" ] && ! grep -q '"admins"' "$OFFICE_DATA/office-server.json" 2>/dev/null; then
+	echo "Missing ADMIN_EMAILS (required on the first install). See the comment at the top of this script." >&2; exit 1
+fi
 
 echo "== Packages: Node.js 22, Caddy"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq ca-certificates curl gnupg debian-keyring debian-archive-keyring apt-transport-https rsync >/dev/null
-if ! node --version 2>/dev/null | grep -q '^v22\.'; then
+if ! node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a===22&&b>=13?0:1)' 2>/dev/null; then
 	curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null
 	apt-get install -y -qq nodejs >/dev/null
 fi
@@ -54,8 +58,12 @@ fi
 node -e 'const [a,b]=process.versions.node.split(".").map(Number); if (a<22||(a===22&&b<13)) { console.error("Node 22.13+ required, have "+process.version); process.exit(1) }'
 
 echo "== Service user and folders"
+# tldraw office runs as `tldraw`, the bridge as `tldraw-bridge` (also in group `tldraw`, to read the
+# shared settings file). Each data folder is private to its own user.
 id tldraw >/dev/null 2>&1 || useradd --system --home-dir "$OFFICE_DATA" --shell /usr/sbin/nologin tldraw
-install -d -o tldraw -g tldraw -m 700 "$OFFICE_DATA" "$BRIDGE_DATA"
+id tldraw-bridge >/dev/null 2>&1 || useradd --system --home-dir "$BRIDGE_DATA" --shell /usr/sbin/nologin --groups tldraw tldraw-bridge
+install -d -o tldraw -g tldraw -m 700 "$OFFICE_DATA"
+install -d -o tldraw-bridge -g tldraw-bridge -m 700 "$BRIDGE_DATA"
 
 echo "== Code"
 install -d "$APP"
@@ -92,11 +100,16 @@ if [ ! -f "$OFFICE_DATA/office-server.json" ] || [ -n "$ADMIN_EMAILS" ]; then
 fi
 cp "$APP/deploy/auth.mjs" "$OFFICE_DATA/auth.mjs"
 cp "$APP/src/bridge-hooks.mjs" "$APP/src/linear-signin.mjs" "$APP/src/linear-oauth.mjs" "$OFFICE_DATA/"
-chown -R tldraw:tldraw "$OFFICE_DATA" "$BRIDGE_DATA"
+chown -R tldraw:tldraw "$OFFICE_DATA"
+chown -R tldraw-bridge:tldraw-bridge "$BRIDGE_DATA"
 
 echo "== HTTPS (Caddy)"
+# This replaces /etc/caddy/Caddyfile: the server is dedicated to tldraw office.
 cat > /etc/caddy/Caddyfile <<EOF
 $DOMAIN {
+	request_body {
+		max_size 100MB
+	}
 	reverse_proxy 127.0.0.1:3333
 }
 EOF

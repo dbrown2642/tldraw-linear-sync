@@ -17,6 +17,22 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
+// Public endpoints are reachable without signing in: never buffer more than this.
+// Linear webhook payloads and settings forms are far smaller.
+const MAX_BODY_BYTES = 256 * 1024
+class TooLarge extends Error {}
+async function readLimited(request, limit) {
+	if (Number(request.headers.get('content-length') ?? 0) > limit) throw new TooLarge()
+	const chunks = []
+	let size = 0
+	for await (const chunk of request.body ?? []) {
+		size += chunk.byteLength
+		if (size > limit) throw new TooLarge()
+		chunks.push(chunk)
+	}
+	return Buffer.concat(chunks).toString('utf8')
+}
+
 const isLocal = (ip) => ip === '127.0.0.1' || ip === '::1' || ip.startsWith('::ffff:127.')
 const CONNECTION_LOG_MS = 10 * 60 * 1000
 
@@ -94,14 +110,15 @@ export function bridgeHooks({
 			const res = await fetch(bridgeUrl + path + (qs ? `?${qs}` : ''), {
 				method: request.method,
 				headers,
-				body: ['GET', 'HEAD'].includes(request.method) ? undefined : await request.text(),
+				body: ['GET', 'HEAD'].includes(request.method) ? undefined : await readLimited(request, MAX_BODY_BYTES),
 				redirect: 'manual',
 				signal: AbortSignal.timeout(20_000),
 			})
 			const out = new Headers(res.headers)
 			for (const h of ['content-length', 'transfer-encoding', 'connection', 'keep-alive']) out.delete(h)
 			return new Response(res.body, { status: res.status, headers: out })
-		} catch {
+		} catch (e) {
+			if (e instanceof TooLarge) return new Response('Request body too large.', { status: 413 })
 			return new Response('Linear sync is unavailable: the bridge process is not running.', {
 				status: 503,
 				headers: { 'content-type': 'text/plain; charset=utf-8' },
@@ -136,7 +153,7 @@ export function bridgeHooks({
 			// Public, for Linear: webhook deliveries. The bridge checks their signature.
 			if (url.pathname === '/linear/webhook' && request.method === 'POST') return proxyToBridge(request, url, null, '/webhook')
 			// Public, for an uptime monitor: is syncing healthy? No names or details.
-			if (url.pathname === '/linear/health') {
+			if (url.pathname === '/linear/health' && request.method === 'GET') {
 				const res = await proxyToBridge(request, url, null, '/health')
 				return res.status === 503 && res.headers.get('content-type')?.startsWith('text/plain')
 					? Response.json({ ok: false, problems: ['The bridge process is not running.'] }, { status: 503 })

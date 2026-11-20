@@ -6,7 +6,7 @@ import { describe, it } from 'node:test'
 import { buildSchema, parse, validate } from 'graphql'
 import { Linear } from '../src/linear.mjs'
 import { PendingAuth } from '../src/linear-oauth.mjs'
-import { linearSignIn } from '../src/linear-signin.mjs'
+import { linearSignIn, safeReturnTo } from '../src/linear-signin.mjs'
 import { verifyWebhook } from '../src/web.mjs'
 
 const sign = (secret, body) => createHmac('sha256', secret).update(body).digest('hex')
@@ -64,6 +64,19 @@ describe('app tokens', () => {
 		await new Linear(credential, { url: 'http://x' }).teams()
 		assert.equal(calls, 2)
 	})
+	it('reports an expired or revoked refresh token as an authentication error (reconnect needed)', async () => {
+		globalThis.fetch = async () => new Response('{}', { status: 200 })
+		const credential = {
+			tokens: { accessToken: 'a', refreshToken: 'dead', expiresAt: Date.now() - 1, scope: '' },
+			refresh: async () => {
+				const e = new Error('invalid_grant')
+				e.status = 401
+				throw e
+			},
+			onRefresh: () => {},
+		}
+		await assert.rejects(new Linear(credential, { url: 'http://x' }).teams(), (e) => e.isAuth === true && /Reconnect Linear/.test(e.message))
+	})
 	it('sends createAsUser only when connected as an app', async () => {
 		const inputs = []
 		globalThis.fetch = async (_url, init) => {
@@ -104,7 +117,7 @@ describe('sign in with Linear', () => {
 		const state = new URL(start.headers.get('location')).searchParams.get('state')
 		let signedIn = null
 		const res = await signin.middleware({
-			request: new Request(`http://office/login/callback?code=c&state=${state}`),
+			request: new Request(`http://office/login/callback?code=c&state=${state}`, { headers: { cookie: `linear_signin_state=${state}` } }),
 			origin: 'http://office',
 			signIn: (person, returnTo) => ((signedIn = { person, returnTo }), new Response(null, { status: 302 })),
 		})
@@ -122,6 +135,30 @@ describe('sign in with Linear', () => {
 	it('refuses deactivated accounts', async () => {
 		const { res, signedIn } = await flow('acme', { active: false })
 		assert.equal(signedIn, null)
+		assert.equal(res.status, 403)
+	})
+	it('refuses a callback opened in a different browser (login CSRF)', async () => {
+		const signin = linearSignIn({ workspace: 'acme', apiUrl: 'http://x/graphql', env })
+		const start = await signin.middleware({ request: new Request('http://office/login'), origin: 'http://office', signIn: () => null })
+		const state = new URL(start.headers.get('location')).searchParams.get('state')
+		let signedIn = false
+		const res = await signin.middleware({ request: new Request(`http://office/login/callback?code=c&state=${state}`), origin: 'http://office', signIn: () => ((signedIn = true), new Response()) })
+		assert.equal(res.status, 400)
+		assert.equal(signedIn, false)
+	})
+	it('only returns people to paths on this server', () => {
+		assert.equal(safeReturnTo('/f/abc?d=s1'), '/f/abc?d=s1')
+		for (const bad of ['//evil.test', '/\\evil.test', '/\t/evil.test', 'https://evil.test', 'evil', '/ok\nx', null]) assert.equal(safeReturnTo(bad), '/', String(bad))
+	})
+	it('refuses Linear guest accounts', async () => {
+		globalThis.fetch = async (url) =>
+			String(url).endsWith('/token')
+				? new Response(JSON.stringify({ access_token: 't', expires_in: 60 }))
+				: new Response(JSON.stringify({ data: { viewer: { name: 'G', email: 'g@x.test', active: true, guest: true }, organization: { urlKey: 'acme' } } }))
+		const signin = linearSignIn({ workspace: 'acme', apiUrl: 'http://x/graphql', env })
+		const start = await signin.middleware({ request: new Request('http://office/login'), origin: 'http://office', signIn: () => null })
+		const state = new URL(start.headers.get('location')).searchParams.get('state')
+		const res = await signin.middleware({ request: new Request(`http://office/login/callback?code=c&state=${state}`, { headers: { cookie: `linear_signin_state=${state}` } }), origin: 'http://office', signIn: () => new Response() })
 		assert.equal(res.status, 403)
 	})
 	it('refuses a callback with an unknown state', async () => {

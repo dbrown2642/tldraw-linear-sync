@@ -6,7 +6,8 @@ Operating tldraw office and the Linear bridge. Installation: [deploy.md](deploy.
 
 - **Uptime monitor.** It checks `https://<server>/linear/health`, which returns 503 when any of the following holds:
   - Linear is not connected;
-  - Linear rejected the credentials;
+  - Linear rejected the credentials (revoked, expired, app uninstalled);
+  - polling found comments the webhook did not deliver (in the last hour);
   - checking Linear or reaching tldraw office has failed for 3 minutes;
   - a linked board has been disconnected for 2 minutes;
   - a comment has waited more than 10 minutes;
@@ -25,8 +26,9 @@ Comments that cannot be delivered wait in the bridge's outbox and are retried, w
 | Status on `/linear` | Action |
 |---|---|
 | Page shows "Linear sync is unavailable: the bridge process is not running." | `sudo systemctl status tldraw-linear-bridge`. If it isn't restarting, run `journalctl -u tldraw-linear-bridge -n 200` and send the output to the maintainer. |
-| "Linear rejected the credentials" / "The Linear app was uninstalled" | Click **Disconnect**, then **Connect Linear**. |
-| "Checking Linear … has failed" | Linear is unreachable. Check <https://linearstatus.com>. Syncing resumes on its own. |
+| "Linear rejected the credentials" | Click **Disconnect**, then **Connect Linear**. Happens when the app is uninstalled or its access revoked, after more than 30 days without a token refresh (e.g. the server was off), or after restoring an older backup. |
+| "Checking Linear … has failed" | Linear is unreachable from the server. Check <https://linearstatus.com> and the server's network. Syncing resumes on its own. |
+| "Polling found Linear comments that the webhook did not deliver" | In the Linear app's settings, check that the webhook URL is `https://<server>/linear/webhook`, the Comments event is selected, and the signing secret matches `LINEAR_WEBHOOK_SECRET` in `/etc/tldraw-office.env`. |
 | "Reaching tldraw office has failed" | `sudo systemctl status tldraw-office`; `sudo systemctl restart tldraw-office`. |
 | "Not connected to board …" | If tldraw office was just upgraded, roll back (see [Upgrading tldraw office](#upgrading-tldraw-office)). Otherwise restart the bridge. |
 | "The oldest waiting comment has waited …" | The **Waiting** table lists each comment and its last error. Click **Retry now**. If the error persists, send it to the maintainer. |
@@ -63,6 +65,7 @@ To restore:
 1. `sudo systemctl stop tldraw-linear-bridge tldraw-office`
 2. `sudo tar -C /var/lib -xzf /var/backups/tldraw/tldraw-<date>.tgz`
 3. `sudo systemctl start tldraw-office tldraw-linear-bridge`
+4. If `/linear` shows "Linear rejected the credentials", click **Disconnect** and **Connect Linear**. Linear replaces the refresh token on every refresh (about daily), so the one in a backup older than a day has usually been replaced.
 
 Board edits made after the backup are lost. Comments made after the backup are synced again without duplicates, as long as they were made after 2026-11-20; comments synced before that date used random ids, so they can be posted again.
 
@@ -71,5 +74,5 @@ Board edits made after the backup are lost. Comments made after the backup are s
 - Removing a board's link from an issue does not unlink the board. Paste the link into another issue, or put an issue identifier in the board name.
 - A board copied with its record ids intact (for example exported and imported again) is treated as the original.
 - After a restore, a link in an issue description counts as pasted at restore time, so it can take precedence over a link pasted in a comment more recently.
-- Linear allows 2,500 requests per hour per person for API keys, and 5,000 for an app. The bridge uses about 250 per hour (comments every 20 s, board links every minute, people every 10 minutes), or about 100 when the webhook is configured (comments every 2 minutes). When fewer than a quarter remain, the board-link and people checks pause; comment checks and sending continue.
+- Linear allows 2,500 requests per hour per person for API keys, and 5,000 for an app. The bridge uses about 250 per hour (comments every 20 s, board links every minute, people every 10 minutes). With the webhook configured, it uses about 100 per hour plus one request per new comment on a synced issue. When fewer than a quarter remain, the board-link and people checks pause; comment checks and sending continue.
 - Rich text is converted between tldraw and Markdown for paragraphs, line breaks, lists, bold, italic, code, links and mentions. Other formatting is sent as plain text.

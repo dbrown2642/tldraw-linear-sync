@@ -3,7 +3,7 @@
 //   /linear, /linear/*   settings and status page (signed-in people)
 //   /health              health summary for uptime monitors (public, no names)
 //   /webhook             Linear webhook deliveries (public, verified by signature)
-import { createHmac, timingSafeEqual } from 'node:crypto'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import { PendingAuth, authorizeUrl, exchangeCode } from './linear-oauth.mjs'
 
@@ -53,6 +53,9 @@ export function startWeb({ bridge, port, secret, oauth, webhookSecret }) {
 		return got.length === secretBuf.length && timingSafeEqual(got, secretBuf)
 	}
 	const pending = new PendingAuth()
+	// Messages shown after an action are kept here and referenced by id, so a crafted link can't
+	// make the page display arbitrary text.
+	const flashes = new Map()
 	const redirectUri = () => `${bridge.origin}/linear/oauth/callback`
 
 	const server = createServer(async (req, res) => {
@@ -60,8 +63,11 @@ export function startWeb({ bridge, port, secret, oauth, webhookSecret }) {
 			res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' })
 			res.end(body)
 		}
-		const back = (key, value) => {
-			res.writeHead(303, { location: `/linear?${new URLSearchParams({ [key]: value })}` })
+		const back = (kind, text) => {
+			const id = randomBytes(12).toString('base64url')
+			flashes.set(id, { kind, text, expires: Date.now() + 60_000 })
+			for (const [k, v] of flashes) if (v.expires < Date.now()) flashes.delete(k)
+			res.writeHead(303, { location: `/linear?m=${id}` })
 			res.end()
 		}
 		const redirect = (location) => {
@@ -100,7 +106,8 @@ export function startWeb({ bridge, port, secret, oauth, webhookSecret }) {
 				: `Only ${account?.connectedBy?.name ?? 'the person who connected Linear'} can change the Linear connection.`
 
 			if (req.method === 'GET' && url.pathname === '/linear') {
-				return send(200, page(bridge.status(), person, { oauth: Boolean(oauth), notice: url.searchParams.get('notice'), error: url.searchParams.get('error') }))
+				const flash = flashes.get(url.searchParams.get('m') ?? '')
+				return send(200, page(bridge.status(), person, { oauth: Boolean(oauth), notice: flash?.kind === 'notice' ? flash.text : null, error: flash?.kind === 'error' ? flash.text : null }))
 			}
 
 			if (req.method === 'GET' && url.pathname === '/linear/connect') {
@@ -132,7 +139,7 @@ export function startWeb({ bridge, port, secret, oauth, webhookSecret }) {
 					try {
 						await bridge.connectLinear(key, person)
 					} catch (e) {
-						return back('error', `Linear rejected the key: ${e.message}`)
+						return back('error', `Connecting with the API key failed: ${e.message}`)
 					}
 					return back('notice', 'Connected.')
 				}
@@ -165,7 +172,10 @@ const readBody = (req) =>
 		req.setEncoding('utf8')
 		req.on('data', (d) => {
 			s += d
-			if (s.length > 1024 * 1024) req.destroy()
+			if (s.length > 256 * 1024) {
+				req.destroy()
+				reject(new Error('request body too large'))
+			}
 		})
 		req.on('end', () => resolve(s))
 		req.on('error', reject)

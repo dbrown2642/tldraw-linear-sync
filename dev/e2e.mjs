@@ -40,7 +40,7 @@ await alice.goto(`${ORIGIN}/linear`)
 await alice.screenshot({ path: `${shots}-01-connect.png`, fullPage: true })
 await alice.fill('input[name=apiKey]', 'wrong-key')
 await alice.click('button:has-text("Connect")')
-check(await alice.isVisible('text=Linear rejected the key'), 'a bad key shows a clear error')
+check(await alice.isVisible('text=Connecting with the API key failed'), 'a bad key shows a clear error')
 await alice.fill('input[name=apiKey]', 'lin_api_mock')
 await alice.click('button:has-text("Connect")')
 check(await alice.isVisible('dd:has-text("Acme (mock)")'), 'connecting with a good key works')
@@ -155,7 +155,7 @@ await fetch(`${MOCK}/_mock/describe`, { method: 'POST', body: JSON.stringify({ i
 const linkedByPaste = await until(async () => {
 	await alice.goto(`${ORIGIN}/linear`)
 	return alice.isVisible('td >> text=ENG-2')
-}, 30_000)
+}, 150_000) // board links are checked once a minute
 check(linkedByPaste, 'pasting the board link into ENG-2 links "Design review" to it')
 const card = await until(async () => (await mock()).attachments.find((a) => a.url === `${ORIGIN}/f/${otherId}` && a.issueId === 'i-eng-2'))
 check(card?.title === 'Design review', 'ENG-2 got a link card for the board')

@@ -59,7 +59,13 @@ export class Linear {
 			// would leave one of them holding a dead token.
 			this.refreshing ??= (async () => {
 				if (!c.tokens.refreshToken) throw new LinearError('The Linear connection expired. Connect again.', { status: 401 })
-				const next = await c.refresh(c.tokens.refreshToken)
+				let next
+				try {
+					next = await c.refresh(c.tokens.refreshToken)
+				} catch (e) {
+					// 400/401 from the token endpoint: the refresh token expired (30 days) or was revoked.
+					throw e.status === 401 ? new LinearError(`${e.message}. Reconnect Linear.`, { status: 401 }) : e
+				}
 				c.onRefresh(next)
 				c.tokens = next
 			})().finally(() => (this.refreshing = null))
@@ -72,11 +78,13 @@ export class Linear {
 		if (Date.now() < this.pausedUntil) {
 			throw new LinearError(`Linear asked the bridge to slow down; resuming at ${new Date(this.pausedUntil).toISOString()}`, { code: 'RATELIMITED' })
 		}
+		// Outside the try below: a failed token refresh is an authentication problem, not a network one.
+		const authorization = await this.authorization()
 		let res
 		try {
 			res = await fetch(this.url, {
 				method: 'POST',
-				headers: { 'content-type': 'application/json', authorization: await this.authorization() },
+				headers: { 'content-type': 'application/json', authorization },
 				body: JSON.stringify({ operationName, query, variables }),
 				signal: AbortSignal.timeout(TIMEOUT_MS),
 			})
@@ -180,8 +188,8 @@ export class Linear {
 			`mutation CommentCreate($input: CommentCreateInput!) {
 				commentCreate(input: $input) { success comment { id url } }
 			}`,
-			// doNotSubscribeToIssue: the comment is posted with the connecting person's key, and they
-			// shouldn't end up following every ticket the bridge writes on.
+			// doNotSubscribeToIssue: with an API key, comments are posted as the key's owner, who
+			// shouldn't end up subscribed to every issue the bridge writes on.
 			{ input: { id, issueId, body, doNotSubscribeToIssue: true, ...(parentId && { parentId }), ...(this.isApp && createAsUser && { createAsUser }) } }
 		)
 		return d.commentCreate.comment

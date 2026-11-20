@@ -8,6 +8,11 @@
 import { PendingAuth, authorizeUrl, exchangeCode, oauthConfig } from './linear-oauth.mjs'
 
 const CALLBACK = '/login/callback'
+const STATE_COOKIE = 'linear_signin_state'
+
+/** A same-site path only: no scheme, no host, no //, no backslashes or control characters. */
+export const safeReturnTo = (value) => (typeof value === 'string' && /^\/(?![/\\])[\x21-\x7e]*$/.test(value) ? value : '/')
+const cookie = (request, name) => new RegExp(`(?:^|;\\s*)${name}=([^;]+)`).exec(request.headers.get('cookie') ?? '')?.[1] ?? null
 
 const page = (title, text, status) =>
 	new Response(
@@ -31,7 +36,7 @@ export function linearSignIn({ workspace = process.env.LINEAR_WORKSPACE, apiUrl 
 		const res = await fetch(apiUrl, {
 			method: 'POST',
 			headers: { 'content-type': 'application/json', authorization: `Bearer ${accessToken}` },
-			body: JSON.stringify({ operationName: 'SignInViewer', query: 'query SignInViewer { viewer { name email active } organization { urlKey } }' }),
+			body: JSON.stringify({ operationName: 'SignInViewer', query: 'query SignInViewer { viewer { name email active guest } organization { urlKey } }' }),
 			signal: AbortSignal.timeout(20_000),
 		})
 		const json = await res.json().catch(() => ({}))
@@ -45,12 +50,23 @@ export function linearSignIn({ workspace = process.env.LINEAR_WORKSPACE, apiUrl 
 		async middleware({ request, origin, signIn }) {
 			const url = new URL(request.url)
 			if (url.pathname === '/login' && request.method === 'GET') {
-				const returnTo = url.searchParams.get('returnTo') ?? '/'
+				const returnTo = safeReturnTo(url.searchParams.get('returnTo'))
 				const { state, challenge } = pending.start({ returnTo })
-				return Response.redirect(authorizeUrl(config, { redirectUri: origin + CALLBACK, scope: 'read', state, challenge, actor: 'user' }), 302)
+				// The state is also set as a cookie, so a callback link started in someone else's browser
+				// (login CSRF) is refused.
+				const secure = origin.startsWith('https:') ? '; Secure' : ''
+				return new Response(null, {
+					status: 302,
+					headers: {
+						location: authorizeUrl(config, { redirectUri: origin + CALLBACK, scope: 'read', state, challenge, actor: 'user' }),
+						'set-cookie': `${STATE_COOKIE}=${state}; Path=${CALLBACK}; Max-Age=600; HttpOnly; SameSite=Lax${secure}`,
+					},
+				})
 			}
 			if (url.pathname === CALLBACK && request.method === 'GET') {
-				const started = pending.take(url.searchParams.get('state'))
+				const state = url.searchParams.get('state')
+				if (!state || cookie(request, STATE_COOKIE) !== state) return page('Sign-in failed', 'The sign-in was started in a different browser, or has expired.', 400)
+				const started = pending.take(state)
 				if (!started) return page('Sign-in expired', 'The sign-in request expired or was already used.', 400)
 				if (url.searchParams.get('error')) return page('Sign-in cancelled', 'Linear did not authorize the sign-in.', 400)
 				let person
@@ -62,7 +78,9 @@ export function linearSignIn({ workspace = process.env.LINEAR_WORKSPACE, apiUrl 
 					return page('Sign-in failed', 'Linear could not confirm your identity. Try again.', 502)
 				}
 				if (person.workspace !== workspace) return page('Not allowed', `Only members of the Linear workspace “${workspace}” can sign in.`, 403)
-				if (!person.active || !person.email) return page('Not allowed', 'This Linear account is deactivated.', 403)
+				if (!person.active) return page('Not allowed', 'This Linear account is deactivated.', 403)
+				if (person.guest) return page('Not allowed', 'Linear guest accounts cannot sign in.', 403)
+				if (!person.email) return page('Not allowed', 'This Linear account has no email address.', 403)
 				return signIn({ provider: 'linear', userId: person.email.toLowerCase(), name: person.name }, started.returnTo)
 			}
 			return null
