@@ -6,7 +6,7 @@
 #                            Data: office-data-oauth/, bridge-data/oauth.sqlite
 # The fake-Linear modes use their own data, so tests never touch the real setup.
 NODE="node"; command -v mise >/dev/null 2>&1 && NODE="mise exec -- node"
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 [ -f .env ] || { echo "BRIDGE_SECRET=$(openssl rand -hex 24)" > .env; echo "created .env"; }
 set -a; . ./.env; set +a
 trap 'kill 0' INT TERM EXIT

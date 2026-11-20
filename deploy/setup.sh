@@ -112,7 +112,7 @@ systemctl restart tldraw-linear-bridge
 systemctl start tldraw-backup.timer
 
 echo "== Checks"
-for i in $(seq 1 30); do curl -fsS http://127.0.0.1:3333/healthz >/dev/null 2>&1 && break; sleep 1; done
+for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:3333/healthz >/dev/null 2>&1 && break; sleep 1; done
 curl -fsS http://127.0.0.1:3333/healthz >/dev/null && echo "tldraw office: running" || { echo "tldraw office: NOT running. journalctl -u tldraw-office -n 50" >&2; exit 1; }
 systemctl is-active --quiet tldraw-linear-bridge && echo "bridge: running" || { echo "bridge: NOT running. journalctl -u tldraw-linear-bridge -n 50" >&2; exit 1; }
 if curl -fsS "https://$DOMAIN/healthz" >/dev/null 2>&1; then echo "https://$DOMAIN: reachable"; else echo "https://$DOMAIN: not reachable yet (DNS or certificate pending; Caddy retries automatically)"; fi

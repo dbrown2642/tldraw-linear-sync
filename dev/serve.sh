@@ -3,7 +3,7 @@
 #   OFFICE_DATA  data folder (default office-data)
 #   AUTH_MODULE  sign-in module (default dev/auth.mjs: pick a test person or enter an email)
 NODE="node"; command -v mise >/dev/null 2>&1 && NODE="mise exec -- node"
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 DATA=${OFFICE_DATA:-office-data}
 mkdir -p "$DATA"
 [ -f "$DATA/office-server.json" ] || echo '{ "name": "dev", "auth": { "policy": "./auth.mjs" } }' > "$DATA/office-server.json"

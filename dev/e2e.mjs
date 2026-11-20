@@ -94,7 +94,17 @@ check(reply?.body.startsWith('**Bob Test:**'), 'board reply shows Bob as the aut
 // 5. Replies and new comments from Linear.
 await linearSays({ issue: 'ENG-1', parentId: root.id, userEmail: 'bob@example.test', body: 'Found it, fix is in https://linear.app/acme/profiles/alice' })
 await linearSays({ issue: 'ENG-1', userEmail: 'dana@example.test', body: 'Top-level note from someone who only uses Linear' })
-await sleep(15_000)
+// Wait for the bridge to bring both over (it polls Linear every 20 s), rather than a fixed time.
+{
+	const { SyncClient } = await import('../src/sync-client.mjs')
+	const h = { 'x-bridge-secret': process.env.BRIDGE_SECRET }
+	const sch = (await (await fetch(`${ORIGIN}/api/boards/${boardId}`, { headers: h })).json()).schema.serialized
+	const watch = new SyncClient({ origin: ORIGIN, boardId, schema: sch, headers: h })
+	await watch.connect()
+	const has = (text) => watch.byType('comment').some((c) => JSON.stringify(c.body).includes(text))
+	await until(() => has('Found it') && has('Top-level note from someone'), 90_000)
+	watch.close()
+}
 const { page: carol } = await signedIn(b, 'carol@example.test')
 await carol.goto(`${ORIGIN}/f/${boardId}`); await sleep(2500)
 await carol.mouse.click(513, 355); await sleep(800)

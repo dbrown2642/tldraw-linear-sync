@@ -1,7 +1,7 @@
 #!/bin/sh
 # Download the pinned tldraw office server (office-server.lock.json) and check its checksum.
 set -eu
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 url=$(node -p "require('./office-server.lock.json').url")
 want=$(node -p "require('./office-server.lock.json').sha256")
