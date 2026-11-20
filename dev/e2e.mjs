@@ -60,7 +60,7 @@ await alice.keyboard.press('c'); await alice.mouse.click(500, 370); await sleep(
 await alice.keyboard.type('Can @Bob', { delay: 20 }); await sleep(700); await alice.keyboard.press('Enter')
 await alice.keyboard.type(' check the retry logic?', { delay: 10 }); await alice.keyboard.press('Enter')
 const root = await until(async () => (await mock()).comments.find((c) => c.body.includes('retry logic')))
-check(root && root.body.includes('**Alice Test** commented on [ENG-1 Ingestion flow]'), 'board comment reached Linear under Alice’s name')
+check(root && root.body.startsWith('On [ENG-1 Ingestion flow]'), 'Alice’s own comment (she connected Linear) has no redundant name')
 check(root?.body.includes('https://linear.app/acme/profiles/bob'), '@Bob became a Linear mention')
 check(root?.body.includes(`/f/${boardId}?d=s`), 'the Linear comment links back to the spot')
 console.log('      Linear body:', JSON.stringify(root?.body))

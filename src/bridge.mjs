@@ -347,10 +347,15 @@ export class Bridge {
 			return `@${attrs.label ?? people.find((p) => p.id === attrs.id)?.name ?? 'someone'}`
 		}
 		const text = toMarkdown(comment.body, { mention }) || '_(empty comment)_'
-		if (!root) return `**${author.name}:** ${text}`
+		// Comments are posted with the connected person's key, so Linear shows them as that person.
+		// Name the board author only when it's someone else.
+		const poster = this.store.getJson('linear_account')?.viewer?.email?.toLowerCase()
+		const byPoster = Boolean(author.email && author.email === poster)
+		if (!root) return byPoster ? text : `**${author.name}:** ${text}`
 		const board = this.store.board(boardId)
 		const link = boardLink(this.origin, boardId, thread)
-		let body = `**${author.name}** commented on [${board?.name ?? 'a board'}](${link}):\n\n${text}`
+		const where = `[${board?.name ?? 'a board'}](${link})`
+		let body = `${byPoster ? 'On' : `**${author.name}** on`} ${where}:\n\n${text}`
 		// The board's owner follows threads that start on their board.
 		const owner = (await this.office.access(boardId)).access.find((a) => a.role === 'owner')
 		const ownerEmail = owner && isSignInId(owner.userId) ? emailOf(owner.userId) : null
