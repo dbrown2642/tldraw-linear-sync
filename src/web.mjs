@@ -194,6 +194,7 @@ function page(st, person, { oauth, notice, error }) {
 	const broken = st.boards.filter((b) => b.link_error)
 	const count = (status) => st.counts.filter((c) => c.status === status).reduce((n, c) => n + c.n, 0)
 	const h = st.health
+	const email = person.id?.includes('@') ? person.id.slice(person.id.indexOf(':') + 1) : null
 
 	const connectSection = !mayChange
 		? `<p>Not connected. ${person.adminsExist ? 'A server admin' : 'Any signed-in user'} can connect it.</p>`
@@ -307,11 +308,12 @@ th, td { padding:6px 8px 6px 0; border-bottom:1px solid var(--line); vertical-al
 .row { display:inline-flex; gap:8px; width:100%; max-width:480px; vertical-align:middle } input { flex:1; min-width:0; padding:6px 8px; font:inherit; color:inherit; background:transparent; border:1px solid var(--line); border-radius:4px }
 button, a.button { display:inline-block; padding:6px 12px; font:inherit; border-radius:4px; border:1px solid var(--accent); background:var(--accent); color:var(--bg); cursor:pointer; text-decoration:none }
 button.secondary { background:transparent; color:var(--text); border-color:var(--line) }
+nav { font-size:14px; color:var(--muted) } form.inline { display:inline } button.link { padding:0; border:0; background:none; color:var(--accent); text-decoration:underline; font-size:inherit }
 .message { padding:10px 12px; margin-top:16px; border:1px solid var(--line); border-radius:4px } .message.error { border-color:var(--bad); color:var(--bad) }
 @media (max-width:600px) { table { display:block; overflow-x:auto } }
 </style></head>
 <body><main>
-<header><h1>Linear sync</h1><a href="/">Files</a></header>
+<header><h1>Linear sync</h1><nav>Signed in as ${esc(person.name)}${email ? ` (${esc(email)})` : ''} · <form method="post" action="/auth/sign-out" class="inline"><button class="link">Sign out</button></form> · <a href="/">Files</a></nav></header>
 ${notice ? `<p class="message" role="status">${esc(notice)}</p>` : ''}
 ${error ? `<p class="message error" role="alert">${esc(error)}</p>` : ''}
 ${statusSection}

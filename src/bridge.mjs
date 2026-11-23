@@ -137,6 +137,7 @@ export class Bridge {
 			if ((await fn()) !== SKIPPED) {
 				if (job.outageLogged) this.store.log('info', `${JOB_LABEL[name]} is working again (failed for ${ago(job.failingSince ?? this.now(), this.now())}).`)
 				job.lastOk = this.now()
+				if (name === 'linear') this.store.set('last_linear_check', String(job.lastOk)) // survives restarts
 				job.lastError = null
 				job.failingSince = undefined
 				job.outageLogged = false
@@ -795,7 +796,7 @@ export class Bridge {
 			problems,
 			lastToLinear: this.store.lastDone('to_linear'),
 			lastToBoard: this.store.lastDone('to_board'),
-			lastLinearCheck: this.jobs.linear?.lastOk ?? null,
+			lastLinearCheck: this.jobs.linear?.lastOk ?? (Number(this.store.get('last_linear_check')) || null),
 		}
 	}
 
