@@ -21,7 +21,16 @@ const GIVE_UP_AFTER_MS = 24 * 3600_000 // then a person decides (settings page â
 const LINKS_LOOKBACK_MS = 90 * 24 * 3600_000 // on first connect, pick up board links pasted in the last 90 days
 const LINEAR_OVERLAP_MS = 2 * 60_000 // re-read a little history each poll; ids dedupe it
 const DEVICE_WINDOW_MS = 1_500 // a new device appears ~0.1-0.5 s after its sign-in connects
-const ERROR_RELOG_MS = 10 * 60_000 // repeat a persistent error in the activity log this often
+// A job failure enters the activity log only once it has lasted this long (the same threshold as
+// health), then once more when the job recovers. Brief failures, e.g. while a laptop sleeps, don't.
+const OUTAGE_MS = 2 * 60_000
+const JOB_LABEL = {
+	linear: 'Checking Linear for new comments',
+	links: 'Checking Linear for pasted board links',
+	users: 'Loading Linear people',
+	boards: 'Reaching tldraw office',
+	drain: 'Sending comments',
+}
 
 // Health thresholds.
 const JOB_STALE_MS = 3 * 60_000
@@ -72,7 +81,7 @@ export class Bridge {
 		this.connecting = new Set()
 		/** @type {NodeJS.Timeout[]} */
 		this.timers = []
-		/** @type {Record<string, { busySince?: number, lastOk?: number, lastError?: any, lastErrorAt?: number, loggedAt?: number }>} */
+		/** @type {Record<string, { busySince?: number, lastOk?: number, lastError?: any, lastErrorAt?: number, failingSince?: number, outageLogged?: boolean }>} */
 		this.jobs = {}
 		/** boards the bridge wants open but isn't connected to -> since when */
 		this.boardDownSince = new Map()
@@ -126,18 +135,23 @@ export class Bridge {
 			// A job that returns SKIPPED did no work: it neither succeeded nor failed, so it must not
 			// clear an earlier error (e.g. polling paused because the webhook delivers comments).
 			if ((await fn()) !== SKIPPED) {
+				if (job.outageLogged) this.store.log('info', `${JOB_LABEL[name]} is working again (failed for ${ago(job.failingSince ?? this.now(), this.now())}).`)
 				job.lastOk = this.now()
 				job.lastError = null
+				job.failingSince = undefined
+				job.outageLogged = false
 			}
 		} catch (e) {
-			const message = `${name}: ${e.message}`
-			const repeat = job.lastError?.message === e.message
-			if (!repeat || this.now() - (job.loggedAt ?? 0) > ERROR_RELOG_MS) {
-				this.store.log('error', repeat ? `${message} (still failing)` : message)
-				job.loggedAt = this.now()
-			}
+			const now = this.now()
+			job.failingSince ??= now
 			job.lastError = e
-			job.lastErrorAt = this.now()
+			job.lastErrorAt = now
+			// Every failure goes to the process log (journalctl); the activity log gets outages only.
+			console.error(JSON.stringify({ time: new Date(now).toISOString(), level: 'warn', job: name, message: e.message }))
+			if (!job.outageLogged && (e.isAuth || now - job.failingSince >= OUTAGE_MS)) {
+				this.store.log('error', `${JOB_LABEL[name]} has failed since ${new Date(job.failingSince).toISOString().slice(0, 16).replace('T', ' ')} UTC: ${e.message}`)
+				job.outageLogged = true
+			}
 		} finally {
 			job.busySince = undefined
 		}

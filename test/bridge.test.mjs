@@ -347,6 +347,32 @@ describe('linking by pasting a board link', () => {
 	})
 })
 
+describe('activity log', () => {
+	it('records an outage once it lasts 2 minutes, and its end; brief failures are not recorded', async () => {
+		const t = setup()
+		const fail = () => t.bridge.guard('linear', async () => {
+			throw new Error('fetch failed')
+		})
+		const ok = () => t.bridge.guard('linear', async () => {})
+		const errors = () => t.store.events().filter((e) => e.level === 'error').length
+		await fail()
+		t.tick(30_000)
+		await ok()
+		assert.equal(t.store.events().length, 0, 'a 30-second blip is not logged')
+		await fail()
+		t.tick(60_000)
+		await fail()
+		t.tick(70_000)
+		await fail()
+		t.tick(10 * 60_000)
+		await fail()
+		assert.equal(errors(), 1, 'logged once, not repeated')
+		assert.match(t.store.events()[0].message, /^Checking Linear for new comments has failed since/)
+		await ok()
+		assert.match(t.store.events()[0].message, /is working again \(failed for 12 min\)/)
+	})
+})
+
 describe('health', () => {
 	it('a skipped poll does not hide an earlier failure', async () => {
 		const t = setup()
