@@ -231,30 +231,6 @@ describe('more failure cases', () => {
 		await new Promise((r) => setTimeout(r, 1700))
 		assert.equal(t.store.device('dev1'), null)
 	})
-
-	it('after losing its records, still syncs board replies in a thread that started in Linear', async () => {
-		const t = await linked([])
-		t.bridge.takeLinearComment({ id: 'L-root', body: 'started in Linear', createdAt: new Date().toISOString(), parent: null, issue: { id: ISSUE.id }, user: { name: 'Alice', email: 'alice@x.test' } })
-		await t.drain()
-		const boardThread = t.client.byType('comment-thread')[0]
-		t.linear.comments.push({ id: 'L-root' })
-		// The bridge forgets everything; meanwhile someone replied on the board.
-		const store2 = openStore(join(mkdtempSync(join(tmpdir(), 'bridge-test-')), 'b.sqlite'))
-		store2.setJson('linear_account', t.store.getJson('linear_account'))
-		t.client.records.set('comment:reply', comment('comment:reply', boardThread.id, Date.now()))
-		const b2 = new Bridge({ store: store2, office: t.bridge.office, makeLinear: () => t.linear, makeClient: () => t.client })
-		Object.assign(b2, { linear: t.linear, origin: ORIGIN, self: t.bridge.self, kick: () => {} })
-		Object.defineProperty(b2, 'lastPostAt', { get: () => -Infinity, set: () => {} })
-		t.linear.commentsSince = async () => [{ id: 'L-root', body: 'started in Linear', createdAt: new Date(Date.now() + 1000).toISOString(), parent: null, issue: { id: ISSUE.id }, user: { name: 'Alice', email: 'alice@x.test' } }]
-		await b2.syncBoards()
-		await new Promise((r) => setTimeout(r, 10))
-		await b2.syncBoards()
-		store2.upsertBoard({ ...store2.board(BOARD), linked_at: 0 })
-		await b2.guard('linear', () => b2.pollLinear())
-		for (let i = 0; i < 3; i++) await b2.guard('drain', () => b2.drain())
-		assert.ok(t.linear.comments.some((c) => c.parentId === 'L-root'), 'the board reply reached Linear')
-		assert.equal(t.client.byType('comment-thread').length, 1, 'no duplicate thread on the board')
-	})
 })
 
 describe('Linear -> board', () => {
@@ -275,6 +251,20 @@ describe('Linear -> board', () => {
 		assert.equal(t.client.pushed[0].authorId, 'dev:alice@x.test')
 	})
 
+	it('leaves top-level Linear comments in Linear, and replies in Linear-only threads', async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1)] })
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await t.drain()
+		const now = new Date().toISOString()
+		const who = { name: 'Alice', email: 'alice@x.test' }
+		assert.equal(t.bridge.takeLinearComment({ id: 'L-top', body: 'about the issue', createdAt: now, parent: null, issue: { id: ISSUE.id }, user: who }), false)
+		assert.equal(t.bridge.takeLinearComment({ id: 'L-top-reply', body: 'reply to it', createdAt: now, parent: { id: 'L-top' }, issue: { id: ISSUE.id }, user: who }), false)
+		await t.drain()
+		assert.equal(t.client.pushed.length, 0)
+		assert.equal(t.client.byType('comment-thread').length, 1, 'no new thread on the board')
+	})
+
 	it('doesn’t bring back comments the bridge itself posted (no echo)', async () => {
 		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1)] })
 		await t.bridge.syncBoards()
@@ -284,6 +274,72 @@ describe('Linear -> board', () => {
 		t.bridge.takeLinearComment({ id: ours.id, body: ours.body, createdAt: new Date().toISOString(), parent: null, issue: { id: ISSUE.id }, user: {} })
 		await t.drain()
 		assert.equal(t.client.pushed.length, 0)
+	})
+})
+
+describe('Linear-started threads (setting)', () => {
+	it('when turned on, a top-level Linear comment becomes a thread on the board', async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1), { id: 'shape:s', typeName: 'shape', parentId: 'page:page', x: 100, y: 200 }] })
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await t.drain()
+		t.store.upsertBoard({ ...t.store.board(BOARD), linked_at: 0 })
+		t.bridge.setTopLevelToBoard(true, { name: 'Admin' })
+		assert.ok(t.bridge.linearIssuesToWatch().has(ISSUE.id))
+		const taken = t.bridge.takeLinearComment({ id: 'L-top', body: 'about the issue', createdAt: new Date().toISOString(), parent: null, issue: { id: ISSUE.id }, user: { name: 'Alice', email: 'alice@x.test' } })
+		assert.equal(taken, true)
+		await t.drain()
+		const made = t.client.byType('comment-thread').find((r) => r.meta?.linear?.commentId === 'L-top')
+		assert.deepEqual(made?.anchor, { type: 'point', x: 40, y: 140 }, 'pinned above-left of the content')
+		assert.ok(t.client.byType('comment').some((r) => r.threadId === made.id))
+		t.bridge.setTopLevelToBoard(false, { name: 'Admin' })
+		assert.equal(t.bridge.takeLinearComment({ id: 'L-top2', body: 'x', createdAt: new Date().toISOString(), parent: null, issue: { id: ISSUE.id }, user: {} }), false)
+	})
+})
+
+describe('link cards on the issue', () => {
+	it('adds the card once, renames it with the board, and marks it when the board is deleted', async () => {
+		const t = setup()
+		const cards = []
+		t.linear.addBoardCard = async (c) => void cards.push(c)
+		await t.bridge.syncBoards()
+		await t.bridge.syncBoards()
+		assert.deepEqual(cards, [{ issueId: ISSUE.id, url: `${ORIGIN}/f/${BOARD}`, title: 'ENG-1 Board', deleted: false }])
+		t.office.boards = async () => [{ boardId: BOARD, name: 'ENG-1 Board v2', lastActiveAt: null }]
+		await t.bridge.syncBoards()
+		assert.equal(cards.at(-1).title, 'ENG-1 Board v2')
+		t.office.boards = async () => [{ boardId: 'other', name: 'Other', lastActiveAt: null }]
+		await t.bridge.syncBoards()
+		assert.deepEqual(cards.at(-1), { issueId: ISSUE.id, url: `${ORIGIN}/f/${BOARD}`, title: 'ENG-1 Board v2 (deleted)', deleted: true })
+		const n = cards.length
+		await t.bridge.syncBoards()
+		t.office.boards = async () => []
+		await t.bridge.syncBoards()
+		assert.equal(cards.length, n, 'no further updates, and an empty board list is not taken as deletions')
+	})
+})
+
+describe('pasted board links via webhook', () => {
+	it('checks for links right away when a delivery contains a board link, and only then', async () => {
+		const t = setup()
+		let scans = 0
+		t.linear.linksTo = async () => (scans++, [])
+		const deliver = async (payload) => {
+			await t.bridge.onWebhook(payload)
+			await new Promise((r) => setTimeout(r, 5))
+		}
+		await deliver({ type: 'Issue', action: 'update', data: { id: 'i', description: 'see board' } })
+		await deliver({ type: 'Attachment', action: 'create', data: { url: `${ORIGIN}/f/${BOARD}`, subtitle: 'tldraw board' } })
+		await deliver({ type: 'Issue', action: 'remove', data: { id: 'i', description: `${ORIGIN}/f/${BOARD}` } })
+		assert.equal(scans, 0, 'no link, the bridge’s own card, or a removal: no check')
+		await deliver({ type: 'Issue', action: 'update', data: { id: 'i', description: `see ${ORIGIN}/f/${BOARD}` } })
+		assert.equal(scans, 1)
+		await deliver({ type: 'Attachment', action: 'create', data: { url: `${ORIGIN}/f/${BOARD}`, subtitle: 'Design' } })
+		assert.equal(scans, 2)
+		t.store.addThread({ thread_id: 'comment-thread:x', board_id: BOARD, issue_id: ISSUE.id, root_linear_id: 'L-mine', origin: 'board' })
+		t.store.addComment({ tldraw_id: 'comment:x', linear_id: 'L-mine', thread_id: 'comment-thread:x', board_id: BOARD, direction: 'to_linear', payload: {}, created_at: 1 })
+		await deliver({ type: 'Comment', action: 'create', data: { id: 'L-mine', issueId: ISSUE.id, body: `On [b](${ORIGIN}/f/${BOARD})` } })
+		assert.equal(scans, 2, 'the bridge’s own comments link to boards; they don’t trigger a check')
 	})
 })
 
@@ -391,8 +447,12 @@ describe('health', () => {
 		t.linear.comment = async () => (fetched++, null)
 		await t.bridge.onWebhook({ type: 'Comment', action: 'create', data: { id: 'c1', issueId: 'some-other-issue' } })
 		assert.equal(fetched, 0)
+		// A linked issue with no synced threads yet: its comments stay in Linear, so no fetch either.
 		t.store.upsertBoard({ board_id: BOARD, name: 'x', issue_id: ISSUE.id, linked_at: 0 })
 		await t.bridge.onWebhook({ type: 'Comment', action: 'create', data: { id: 'c2', issueId: ISSUE.id } })
+		assert.equal(fetched, 0)
+		t.store.addThread({ thread_id: 'comment-thread:a', board_id: BOARD, issue_id: ISSUE.id, root_linear_id: 'L-root', origin: 'board' })
+		await t.bridge.onWebhook({ type: 'Comment', action: 'create', data: { id: 'c3', issueId: ISSUE.id } })
 		assert.equal(fetched, 1)
 	})
 

@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
  * @typedef {{ board_id: string, name: string | null, issue_key: string | null, issue_id: string | null,
  *   issue_title: string | null, issue_url: string | null, link_error: string | null, linked_at: number | null,
  *   server_clock: number, seen_at: number | null, active_at: number | null, link_source: string | null,
- *   card_issue_id: string | null }} BoardRow
+ *   card_issue_id: string | null, card_title: string | null }} BoardRow
  * @typedef {{ thread_id: string, board_id: string, issue_id: string, root_linear_id: string, origin: 'board' | 'linear',
  *   created_at: number }} ThreadRow
  * @typedef {{ tldraw_id: string, linear_id: string, thread_id: string, board_id: string,
@@ -61,6 +61,8 @@ const MIGRATIONS = [
 	// 3: migration 2 replaced the pasted-link table without rescanning, which would have left boards
 	// linked by a pasted link unlinked. Forget the scan position so every link is found again.
 	`DELETE FROM settings WHERE key = 'links_cursor';`,
+	// 4: the title on a board's link card, so renames and deletions can update it.
+	(db) => addColumn(db, 'boards', 'card_title TEXT'),
 ]
 
 function addColumn(db, table, column) {
@@ -139,7 +141,7 @@ export function openStore(path) {
 					link_source = excluded.link_source`).run(
 				withNulls(b, ['board_id', 'name', 'issue_key', 'issue_id', 'issue_title', 'issue_url', 'link_error', 'linked_at', 'seen_at', 'active_at', 'link_source'])
 			),
-		setCardIssue: (id, issueId) => q('UPDATE boards SET card_issue_id = ? WHERE board_id = ?').run(issueId, id),
+		setCard: (id, issueId, title) => q('UPDATE boards SET card_issue_id = ?, card_title = ? WHERE board_id = ?').run(issueId, title, id),
 
 		/** Record a place a board's link appears. Returns true if it's new. */
 		addBoardLink: (l) =>

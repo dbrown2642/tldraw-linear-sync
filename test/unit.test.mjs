@@ -108,7 +108,7 @@ describe('canChange (who may connect or disconnect Linear)', () => {
 describe('store', () => {
 	it('opens a fresh database and reopens it (migrations are repeatable)', () => {
 		const s = tempStore()
-		assert.equal(s.db.prepare('PRAGMA user_version').get().user_version, 3)
+		assert.equal(s.db.prepare('PRAGMA user_version').get().user_version, 4)
 	})
 
 	it('upgrades a database from before versioning, and rescans pasted links', () => {
@@ -127,7 +127,7 @@ describe('store', () => {
 			INSERT INTO comments VALUES ('comment:a', 'L', 't', 'b', 'to_linear', 'done', '{}', 0, 0, NULL, 1, 2);`)
 		old.close()
 		const s = openStore(path)
-		assert.equal(s.db.prepare('PRAGMA user_version').get().user_version, 3)
+		assert.equal(s.db.prepare('PRAGMA user_version').get().user_version, 4)
 		assert.equal(s.get('links_cursor'), null, 'pasted links get rescanned')
 		assert.equal(s.get('linear_api_key'), 'k', 'settings kept')
 		assert.equal(s.board('b').issue_key, 'OPS-57', 'boards kept')

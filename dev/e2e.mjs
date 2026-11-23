@@ -91,10 +91,10 @@ const reply = await until(async () => (await mock()).comments.find((c) => c.pare
 check(reply?.parent?.id === root?.id, 'board reply is nested under the thread in Linear')
 check(reply?.body.startsWith('**Bob Test:**'), 'board reply shows Bob as the author')
 
-// 5. Replies and new comments from Linear.
+// 5. Replies from Linear go to the board; top-level comments stay in Linear.
 await linearSays({ issue: 'ENG-1', parentId: root.id, userEmail: 'bob@example.test', body: 'Found it, fix is in https://linear.app/acme/profiles/alice' })
 await linearSays({ issue: 'ENG-1', userEmail: 'dana@example.test', body: 'Top-level note from someone who only uses Linear' })
-// Wait for the bridge to bring both over (it polls Linear every 20 s), rather than a fixed time.
+// Wait for the bridge to bring the reply over (it polls Linear every 20 s), rather than a fixed time.
 {
 	const { SyncClient } = await import('../src/sync-client.mjs')
 	const h = { 'x-bridge-secret': process.env.BRIDGE_SECRET }
@@ -102,7 +102,8 @@ await linearSays({ issue: 'ENG-1', userEmail: 'dana@example.test', body: 'Top-le
 	const watch = new SyncClient({ origin: ORIGIN, boardId, schema: sch, headers: h })
 	await watch.connect()
 	const has = (text) => watch.byType('comment').some((c) => JSON.stringify(c.body).includes(text))
-	await until(() => has('Found it') && has('Top-level note from someone'), 90_000)
+	await until(() => has('Found it'), 90_000)
+	check(!has('Top-level note from someone'), 'top-level Linear comment stays in Linear')
 	watch.close()
 }
 const { page: carol } = await signedIn(b, 'carol@example.test')
@@ -119,9 +120,6 @@ check(await carol.isVisible('text=Found it, fix is in'), 'Linear reply shows in 
 	check(fromLinear?.authorId === bobDevice, 'Bob’s Linear reply uses his named device, so he sees "You" and others see his name')
 }
 await carol.keyboard.press('Escape')
-await carol.mouse.click(1307, 21); await sleep(800)
-await carol.screenshot({ path: `${shots}-04-sidebar.png` })
-check(await carol.isVisible('text=Top-level note from someone'), 'top-level Linear comment became a board thread')
 
 // 6. No echoes, no duplicates.
 await sleep(12_000)
@@ -129,7 +127,7 @@ const all = (await mock()).comments
 const inThread = all.filter((c) => c.id === root.id || c.parent?.id === root.id)
 check(inThread.length === 3, `the thread has exactly 3 comments in Linear, no echoes or duplicates (has ${inThread.length})`)
 const notes = all.filter((c) => c.body.includes('Top-level note from someone'))
-check(notes.length === 1, `the Linear-started comment exists once (${notes.length})`)
+check(notes.length === 1, `the top-level Linear comment exists once (${notes.length})`)
 
 // 7. Link a board the way people would: paste its link into a ticket.
 const other = await alice.evaluate(async () =>

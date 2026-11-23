@@ -5,7 +5,9 @@ const DEFAULT_URL = 'https://api.linear.app/graphql'
 const TIMEOUT_MS = 20_000
 
 /** Subtitle on the link cards the bridge adds, so it can tell its own cards from people's links. */
-export const CARD_SUBTITLE = 'tldraw board · comments sync both ways'
+export const CARD_SUBTITLE = 'tldraw board'
+/** Subtitles of link cards the bridge made, including earlier versions': these aren't pasted links. */
+export const OWN_CARD_SUBTITLES = new Set([CARD_SUBTITLE, 'tldraw board · comments sync both ways', 'tldraw board · deleted'])
 
 export class LinearError extends Error {
 	/** @param {string} message @param {{ status?: number, code?: string }} [info] */
@@ -263,7 +265,7 @@ export class Linear {
 		const [attachments, issues, comments] = await Promise.all([rest('attachments'), rest('issues'), rest('comments')])
 		return [
 			...attachments
-				.filter((a) => a.subtitle !== CARD_SUBTITLE)
+				.filter((a) => !OWN_CARD_SUBTITLES.has(a.subtitle))
 				.map((a) => ({ source: `attachment:${a.id}`, text: a.url, at: a.createdAt, by: a.creator?.email ?? null, issue: a.issue })),
 			...issues.map((i) => ({ source: `description:${i.id}`, text: i.description ?? '', at: null, by: null, issue: i })),
 			...comments
@@ -272,12 +274,15 @@ export class Linear {
 		]
 	}
 
-	/** Show the board as a link card on the ticket. Safe to repeat: same URL updates the card. */
-	async addBoardCard({ issueId, url, title }) {
+	/**
+	 * Show the board as a link card on the issue. Linear updates the existing card when the issue
+	 * and URL are the same, so this also renames a card, or marks it deleted.
+	 */
+	async addBoardCard({ issueId, url, title, deleted = false }) {
 		await this.gql(
 			'AttachmentCreate',
 			`mutation AttachmentCreate($input: AttachmentCreateInput!) { attachmentCreate(input: $input) { success } }`,
-			{ input: { issueId, url, title, subtitle: CARD_SUBTITLE } }
+			{ input: { issueId, url, title, subtitle: deleted ? 'tldraw board · deleted' : CARD_SUBTITLE } }
 		)
 	}
 }

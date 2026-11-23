@@ -8,7 +8,7 @@ Copies comment threads between tldraw office boards and Linear issues, in both d
   - its link is pasted into the issue (description, comment, or links) by someone who can open the board; the most recently pasted link applies;
   - its name contains the issue identifier (`ENG-123`); this takes precedence.
 
-  The issue then shows a link to the board.
+  The issue then shows a link card for the board (subtitle "tldraw board"). The card's title follows the board's name; when the board is deleted, the card is marked "(deleted)".
 - **Board to Linear.**
   - Each thread becomes a comment on the issue, with a link to the thread's location on the board.
   - Replies are nested under it.
@@ -16,14 +16,14 @@ Copies comment threads between tldraw office boards and Linear issues, in both d
   - The board owner is mentioned (cc) on new threads started by others.
   - When a board is linked, its unresolved threads are copied without sending mention notifications.
 - **Linear to board.**
-  - Replies are added to the board thread.
-  - A new top-level comment on the issue becomes a new thread, placed above and to the left of the board's content.
+  - Replies to a synced thread are added to the board thread.
+  - Top-level comments on the issue stay in Linear, unless an admin turns on "Copy new top-level comments on a linked issue to the board" on `/linear`. Then each becomes a thread pinned above and to the left of the board's content.
 - **Authors.**
   - Connected as the Linear app, comments appear in Linear as "<author> (via <app>)".
   - Connected with an API key, they are posted as the key's owner, with the author's name in bold.
 - **Not synced:** unlinked boards; resolved threads when a board is first linked; Linear comments made before the board was linked; edits, deletions, reactions, resolving, attachments.
 
-`/linear` shows the connection, health, linked boards, waiting and failed comments, and activity. `/linear/health` is for uptime monitoring. See [docs/runbook.md](docs/runbook.md).
+`/linear` shows the connection, health, linked boards, settings, waiting and failed comments, and activity. `/linear/health` is for uptime monitoring. See [docs/runbook.md](docs/runbook.md).
 
 ## Running locally
 

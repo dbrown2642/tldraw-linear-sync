@@ -5,7 +5,7 @@
 // Jobs run on timers and never throw: failures are recorded and surface through health().
 import { boardLink } from './deep-link.mjs'
 import { boardCommentIdFor, boardThreadIdFor, linearIdFor } from './ids.mjs'
-import { Linear, LinearError } from './linear.mjs'
+import { Linear, LinearError, OWN_CARD_SUBTITLES } from './linear.mjs'
 import { refreshTokens } from './linear-oauth.mjs'
 import { emailOf, isSignInId } from './office.mjs'
 import { fromMarkdown, toMarkdown, toPlainText } from './richtext.mjs'
@@ -243,11 +243,11 @@ export class Bridge {
 		const teamKeys = (this.store.getJson('linear_account')?.teams ?? []).map((t) => t.key.toUpperCase())
 		const boards = await this.office.boards()
 		for (const b of boards) await this.updateLink(b, teamKeys)
-		await this.addBoardCards()
-
-		// Hold a live connection to every linked board, and to boards with synced threads.
 		const exists = new Set(boards.map((b) => b.boardId))
 		this.existingBoards = exists
+		await this.updateBoardCards()
+
+		// Hold a live connection to every linked board, and to boards with synced threads.
 		const wanted = new Set([
 			...this.store.boards().filter((b) => b.issue_id && exists.has(b.board_id)).map((b) => b.board_id),
 			...this.store.boardsWithThreads().filter((id) => exists.has(id)),
@@ -306,16 +306,26 @@ export class Bridge {
 		this.store.upsertBoard(row)
 	}
 
-	/** Show each linked board as a link card on its ticket, once per link. */
-	async addBoardCards() {
+	/**
+	 * Show each linked board as a link card on its issue, and keep the card's title in step with the
+	 * board: renamed when the board is, marked deleted when it's deleted.
+	 */
+	async updateBoardCards() {
 		for (const b of this.store.boards()) {
-			if (!b.issue_id || b.card_issue_id === b.issue_id) continue
+			const deleted = this.boardGone(b.board_id)
+			// An empty board list is more likely a hiccup than every board deleted: change nothing.
+			if (deleted && this.existingBoards.size === 0) continue
+			// A deleted board's card stays on the issue it was on; it's no longer linked to one.
+			const issueId = deleted ? b.card_issue_id : b.issue_id
+			if (!issueId) continue
+			const title = deleted ? `${b.name ?? 'Board'} (deleted)` : b.name ?? 'Board'
+			if (b.card_issue_id === issueId && (b.card_title ?? b.name) === title) continue
 			try {
-				await this.linear?.addBoardCard({ issueId: b.issue_id, url: `${this.origin}/f/${b.board_id}`, title: b.name })
+				await this.linear?.addBoardCard({ issueId, url: `${this.origin}/f/${b.board_id}`, title, deleted })
 			} catch (e) {
-				this.store.log('warn', `Adding the board link to ${b.issue_key} failed: ${e.message}`)
+				this.store.log('warn', `Updating the board link on ${b.issue_key ?? 'an issue'} failed: ${e.message}`)
 			}
-			this.store.setCardIssue(b.board_id, b.issue_id) // cosmetic: one try per link
+			this.store.setCard(b.board_id, issueId, title) // cosmetic: one try per change
 		}
 	}
 
@@ -604,8 +614,7 @@ export class Bridge {
 		if (!this.boardsReadyAt && this.now() - this.startedAt < 2 * 60_000) return SKIPPED
 		if (this.webhookSecret && this.now() - this.lastPollAt < POLL_WITH_WEBHOOK_MS) return SKIPPED
 		this.lastPollAt = this.now()
-		const linkedIssues = this.store.boards().filter((b) => b.issue_id).map((b) => b.issue_id)
-		const issues = [...new Set([...linkedIssues, ...this.store.issuesWithThreads()])]
+		const issues = [...this.linearIssuesToWatch()]
 		const cursor = this.store.get('linear_cursor') ?? new Date(this.now()).toISOString()
 		const since = new Date(Date.parse(cursor) - LINEAR_OVERLAP_MS).toISOString()
 		const found = await this.linear.commentsSince(issues, since)
@@ -631,15 +640,58 @@ export class Bridge {
 			;(this.jobs.linear ??= {}).lastError = new LinearError('Linear app access was revoked', { status: 401 })
 			return
 		}
-		if (payload.type !== 'Comment' || payload.action !== 'create' || !this.linear) return
+		if (!this.linear) return
+		if (payload.type === 'Comment' && this.store.commentByLinear(payload.data?.id)) return // posted by the bridge
+		if (this.mentionsBoardLink(payload)) this.scanLinksSoon()
+		if (payload.type !== 'Comment' || payload.action !== 'create') return
 		// Before the boards have loaded, leave it to polling (see pollLinear).
 		if (!this.boardsReadyAt) return
-		if (this.store.commentByLinear(payload.data?.id)) return // posted by the bridge
 		// Linear sends every comment in the workspace; fetch only those on issues the bridge syncs.
-		const synced = new Set([...this.store.boards().filter((b) => b.issue_id).map((b) => b.issue_id), ...this.store.issuesWithThreads()])
-		if (!synced.has(payload.data?.issueId)) return
+		if (!this.linearIssuesToWatch().has(payload.data?.issueId)) return
 		const c = await this.linear.comment(payload.data.id)
 		if (c) this.takeLinearComment(c)
+	}
+
+	/**
+	 * Whether a new top-level comment on a linked issue becomes a thread on the board. Off by default:
+	 * such comments are usually about the issue as a whole, and a board comment needs a place on the
+	 * board.
+	 */
+	get topLevelToBoard() {
+		return this.store.get('top_level_to_board') === '1'
+	}
+
+	setTopLevelToBoard(on, person) {
+		this.store.set('top_level_to_board', on ? '1' : null)
+		this.store.log('info', `${person.name} turned ${on ? 'on' : 'off'} copying top-level Linear comments to boards.`)
+	}
+
+	/** Issues whose new Linear comments the bridge may bring to a board. */
+	linearIssuesToWatch() {
+		const linked = this.topLevelToBoard ? this.store.boards().filter((b) => b.issue_id).map((b) => b.issue_id) : []
+		return new Set([...linked, ...this.store.issuesWithThreads()])
+	}
+
+	/** A webhook delivery that contains a link to one of this server's boards. */
+	mentionsBoardLink(payload) {
+		if (!['Comment', 'Issue', 'Attachment'].includes(payload.type) || payload.action === 'remove') return false
+		if (payload.type === 'Attachment' && OWN_CARD_SUBTITLES.has(payload.data?.subtitle)) return false
+		return Boolean(this.origin) && JSON.stringify(payload.data ?? {}).includes(`${this.origin}/f/`)
+	}
+
+	/** Check for pasted board links now rather than at the next scheduled check. */
+	scanLinksSoon() {
+		if (this.jobs.links?.busySince) {
+			this.scanLinksAgain = true // the running check may have started before this link existed
+			return
+		}
+		setImmediate(async () => {
+			await this.guard('links', () => this.scanBoardLinks())
+			if (this.scanLinksAgain) {
+				this.scanLinksAgain = false
+				this.scanLinksSoon()
+			}
+		})
 	}
 
 	/** Called by polling and by the webhook. Safe to call twice. Returns true if it took the comment. */
@@ -648,13 +700,14 @@ export class Bridge {
 		const created = Date.parse(c.createdAt)
 		if (c.parent) {
 			const thread = this.store.threadByRoot(c.parent.id)
-			if (!thread) return false // a Linear-only thread
+			if (!thread) return false // a reply in a Linear-only thread
 			this.store.addComment({ tldraw_id: boardCommentIdFor(c.id), linear_id: c.id, thread_id: thread.thread_id, board_id: thread.board_id, direction: 'to_board', payload: { linear: c }, created_at: created })
 		} else {
-			// Several boards can share a ticket; a new thread goes to the one used most recently.
+			if (!this.topLevelToBoard) return false
+			// Several boards can share an issue; a new thread goes to the one used most recently.
 			const board = this.store
 				.boards()
-				.filter((b) => b.issue_id === c.issue?.id && b.linked_at <= created)
+				.filter((b) => b.issue_id === c.issue?.id && (b.linked_at ?? Infinity) <= created && !this.boardGone(b.board_id))
 				.sort((a, b) => (b.active_at ?? 0) - (a.active_at ?? 0))[0]
 			if (!board) return false // posted before any board was linked to this issue, or none is now
 			const threadId = boardThreadIdFor(c.id)
@@ -712,9 +765,10 @@ export class Bridge {
 		const records = []
 		let thread = client.records.get(row.thread_id)
 		if (newThread && !thread) {
+			const page = client.byType('page').sort((a, b) => (a.index < b.index ? -1 : 1))[0]
 			thread = {
-				id: row.thread_id, typeName: 'comment-thread', pageId: this.firstPage(client).id,
-				anchor: { type: 'point', ...this.linearPinSpot(client) }, createdBy: authorId,
+				id: row.thread_id, typeName: 'comment-thread', pageId: page.id,
+				anchor: { type: 'point', ...this.linearPinSpot(client, page.id) }, createdBy: authorId,
 				createdAt: created(c), resolved: null, isDeleted: false, meta: { linear: { commentId: c.id } },
 			}
 			records.push(thread)
@@ -739,14 +793,9 @@ export class Bridge {
 		return null
 	}
 
-	firstPage(client) {
-		return client.byType('page').sort((a, b) => (a.index < b.index ? -1 : 1))[0]
-	}
-
-	/** Threads started in Linear get a pin just above-left of the board's content, stacked. */
-	linearPinSpot(client) {
-		const page = this.firstPage(client)
-		const shapes = client.byType('shape').filter((r) => r.parentId === page.id)
+	/** Threads started in Linear get a pin just above-left of the page's content, stacked. */
+	linearPinSpot(client, pageId) {
+		const shapes = client.byType('shape').filter((r) => r.parentId === pageId)
 		const x = shapes.length ? Math.min(...shapes.map((s) => s.x)) - 60 : 0
 		const y = shapes.length ? Math.min(...shapes.map((s) => s.y)) - 60 : 0
 		const already = client.byType('comment-thread').filter((r) => r.meta?.linear && !r.isDeleted).length
@@ -816,6 +865,7 @@ export class Bridge {
 			waiting: this.store.waiting().map((r) => ({ ...r, preview: this.preview(r) })),
 			failed: this.store.failed().map((r) => ({ ...r, preview: this.preview(r) })),
 			events: this.store.events(),
+			topLevelToBoard: this.topLevelToBoard,
 			health: this.health(),
 		}
 	}

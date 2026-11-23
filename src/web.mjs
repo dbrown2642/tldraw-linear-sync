@@ -148,6 +148,12 @@ export function startWeb({ bridge, port, secret, oauth, webhookSecret }) {
 					bridge.disconnectLinear(person)
 					return back('notice', 'Disconnected. Nothing is synced until Linear is connected again.')
 				}
+				if (url.pathname === '/linear/settings') {
+					if (!mayChange) return back('error', notAllowed)
+					const on = form.get('topLevelToBoard') === 'on'
+					if (on !== bridge.topLevelToBoard) bridge.setTopLevelToBoard(on, person)
+					return back('notice', 'Saved.')
+				}
 				if (url.pathname === '/linear/retry') {
 					if (!mayChange) return back('error', notAllowed)
 					bridge.store.retryFailed()
@@ -236,7 +242,7 @@ function page(st, person, { oauth, notice, error }) {
 				<li>its link (Share → Copy link) is pasted into the issue’s description, a comment, or its links, by someone who can open the board. If the link is in several issues, the most recently pasted one applies.</li>
 				<li>its name contains the issue identifier, e.g. <code>${esc(keys[0] ?? 'ENG')}-123</code>. This takes precedence over pasted links. Teams: ${keys.map((k) => `<code>${esc(k)}</code>`).join(', ') || 'none'}.</li>
 			</ul>
-			<p>When a board is linked, its unresolved comment threads are copied to the issue; @mentions in them are not re-sent as notifications. After that, new threads and replies are copied in both directions. A thread stays with the issue it was first copied to if the board’s link changes.</p>
+			<p>When a board is linked, its unresolved comment threads are copied to the issue; @mentions in them are not re-sent as notifications. After that, new threads and replies on the board are copied to the issue, and replies to those threads in Linear are copied to the board. ${st.topLevelToBoard ? 'New top-level comments on the issue become threads on the board.' : 'Other comments on the issue stay in Linear.'} A thread stays with the issue it was first copied to if the board’s link changes.</p>
 		</section>`
 		: ''
 
@@ -262,6 +268,14 @@ function page(st, person, { oauth, notice, error }) {
 					: '<p>None.</p>'
 			}
 			${broken.length ? `<h3>Not linked</h3><ul>${broken.map((b) => `<li><a href="${esc(st.origin)}/f/${esc(b.board_id)}">${esc(b.name)}</a>: ${esc(b.link_error)}</li>`).join('')}</ul>` : ''}
+		</section>
+		<section>
+			<h2>Settings</h2>
+			<form method="post" action="/linear/settings">
+				<p><label><input type="checkbox" name="topLevelToBoard"${st.topLevelToBoard ? ' checked' : ''}> Copy new top-level comments on a linked issue to the board</label></p>
+				<p class="muted">Each becomes a thread pinned above and to the left of the board’s content. If several boards are linked to the issue, it goes to the one used most recently. Off: they stay in Linear, and only replies to threads from the board are copied.</p>
+				<p><button>Save</button></p>
+			</form>
 		</section>
 		${
 			st.failed.length
