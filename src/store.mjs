@@ -63,6 +63,8 @@ const MIGRATIONS = [
 	`DELETE FROM settings WHERE key = 'links_cursor';`,
 	// 4: the title on a board's link card, so renames and deletions can update it.
 	(db) => addColumn(db, 'boards', 'card_title TEXT'),
+	// 5: each person's Linear tokens (from signing in), to post their comments as them.
+	`CREATE TABLE person_tokens (email TEXT PRIMARY KEY, name TEXT, tokens TEXT NOT NULL, updated_at INTEGER NOT NULL);`,
 ]
 
 function addColumn(db, table, column) {
@@ -142,6 +144,15 @@ export function openStore(path) {
 				withNulls(b, ['board_id', 'name', 'issue_key', 'issue_id', 'issue_title', 'issue_url', 'link_error', 'linked_at', 'seen_at', 'active_at', 'link_source'])
 			),
 		setCard: (id, issueId, title) => q('UPDATE boards SET card_issue_id = ?, card_title = ? WHERE board_id = ?').run(issueId, title, id),
+
+		// ----- people's Linear tokens -----
+		/** @returns {import('./linear-oauth.mjs').Tokens | null} */
+		personTokens: (email) => JSON.parse(/** @type {string} */ (any(q('SELECT tokens FROM person_tokens WHERE email = ?').get(email))?.tokens ?? 'null')),
+		setPersonTokens: (email, name, tokens) =>
+			q(`INSERT INTO person_tokens (email, name, tokens, updated_at) VALUES (?, ?, ?, ?)
+				ON CONFLICT (email) DO UPDATE SET name = coalesce(excluded.name, name), tokens = excluded.tokens, updated_at = excluded.updated_at`).run(email, name, JSON.stringify(tokens), Date.now()),
+		deletePersonTokens: (email) => q('DELETE FROM person_tokens WHERE email = ?').run(email),
+		peopleWithTokens: () => /** @type {string[]} */ (q('SELECT email FROM person_tokens').all().map((r) => r.email)),
 
 		/** Record a place a board's link appears. Returns true if it's new. */
 		addBoardLink: (l) =>

@@ -1,5 +1,6 @@
 // End-to-end test of the production setup against the fake Linear: Sign in with Linear,
-// Connect Linear (app), comments as "<author> (via app)", replies by webhook, token refresh.
+// Connect Linear (app), comments posted as their author (or by the app under the author's name),
+// replies by webhook, token refresh.
 // Needs `npm run start:oauth` running (separate data: office-data-oauth/, bridge-data/oauth.sqlite).
 import { DatabaseSync } from 'node:sqlite'
 import { chromium } from 'playwright'
@@ -23,6 +24,12 @@ async function until(fn, ms = 20_000) {
 		await sleep(250)
 	}
 }
+const boundDevice = (personId) => {
+	const db = new DatabaseSync('bridge-data/oauth.sqlite', { readOnly: true })
+	const v = db.prepare(`SELECT device_id FROM devices WHERE person_id = ? AND conflict = 0`).get(personId)?.device_id
+	db.close()
+	return v ? String(v) : null
+}
 const savedTokens = () => {
 	const db = new DatabaseSync('bridge-data/oauth.sqlite', { readOnly: true })
 	const v = db.prepare(`SELECT value FROM settings WHERE key = 'linear_oauth'`).get()?.value
@@ -41,7 +48,7 @@ const page = await (await browser.newContext({ viewport: { width: 1200, height: 
 // 1. Sign in with Linear.
 await page.goto(`${ORIGIN}/linear`)
 check(page.url().startsWith(`${MOCK}/oauth/authorize`), 'signing in sends people to Linear')
-check(new URL(page.url()).searchParams.get('scope') === 'read', 'sign-in asks only for read access')
+check(new URL(page.url()).searchParams.get('scope') === 'read,comments:create', 'sign-in asks to read and to comment as the person, nothing more')
 await page.click('text=Approve as Alice Test')
 await page.waitForURL(`${ORIGIN}/linear`)
 check(await page.isVisible('h1:has-text("Linear sync")'), 'after approving, Alice is signed in and back on /linear')
@@ -59,7 +66,8 @@ await page.waitForURL(/\/linear\?m=/)
 check(await page.isVisible('dd:has-text("Linear app")'), 'connected as the Linear app')
 const firstTokens = savedTokens()
 
-// 3. A board comment arrives in Linear under the author's name, without a name prefix.
+// 3. Alice signed in with Linear, so her board comment is posted as her. Bob hasn't: his is posted
+// by the app under his Linear name and picture.
 const board = await (await fetch(`${ORIGIN}/api/boards`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ name: `ENG-1 OAuth test ${randomId().slice(0, 4)}` }) })).json()
 await until(async () => {
 	await page.goto(`${ORIGIN}/linear`)
@@ -69,14 +77,22 @@ const schema = (await (await fetch(`${ORIGIN}/api/boards/${board.boardId}`, { he
 const sc = new SyncClient({ origin: ORIGIN, boardId: board.boardId, schema, headers })
 await sc.connect()
 const pageId = sc.byType('page')[0].id
+// Alice opens the board in her browser; the bridge learns which device is hers.
+await page.goto(`${ORIGIN}/f/${board.boardId}`)
+const aliceDevice = await until(() => boundDevice('linear:alice@example.test'), 30_000)
+check(Boolean(aliceDevice), 'the bridge matched Alice’s browser to her sign-in')
 const tid = `comment-thread:${randomId()}`
 await sc.put([
-	{ id: tid, typeName: 'comment-thread', pageId, anchor: { type: 'point', x: 0, y: 0 }, createdBy: 'linear:alice@example.test', createdAt: Date.now(), resolved: null, isDeleted: false, meta: {} },
-	{ id: `comment:${randomId()}`, typeName: 'comment', threadId: tid, pageId, authorId: 'linear:alice@example.test', createdAt: Date.now(), editedAt: null, body: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Posted through the app' }] }] }, isDeleted: false, meta: {} },
+	{ id: tid, typeName: 'comment-thread', pageId, anchor: { type: 'point', x: 0, y: 0 }, createdBy: aliceDevice, createdAt: Date.now(), resolved: null, isDeleted: false, meta: {} },
+	{ id: `comment:${randomId()}`, typeName: 'comment', threadId: tid, pageId, authorId: aliceDevice, createdAt: Date.now(), editedAt: null, body: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Posted through the app' }] }] }, isDeleted: false, meta: {} },
 ])
 const root = await until(async () => (await mock()).comments.find((c) => c.body.includes('Posted through the app')))
-check(root?.createAsUser === 'Alice Test', `Linear shows the comment as Alice Test (via app) (createAsUser: ${root?.createAsUser})`)
-check(root?.body.startsWith('On [') && !root.body.includes('**Alice'), 'no bold name in the text when connected as an app')
+check(root?.user.email === 'alice@example.test' && !root.createAsUser, `Alice’s comment is posted by Alice’s own Linear account (author: ${root?.user.email ?? root?.user.name})`)
+check(root?.subscribed === true, 'posting as Alice subscribes her to the issue, as commenting in Linear does')
+check(root?.body.startsWith('On [') && !root.body.includes('**Alice'), 'no bold name in the text')
+await sc.put([{ id: `comment:${randomId()}`, typeName: 'comment', threadId: tid, pageId, authorId: 'linear:bob@example.test', createdAt: Date.now(), editedAt: null, body: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Bob, without permission' }] }] }, isDeleted: false, meta: {} }])
+const bobs = await until(async () => (await mock()).comments.find((c) => c.body.includes('Bob, without permission')))
+check(bobs?.createAsUser === 'bob' && bobs?.displayIconUrl === 'https://avatars.example.test/bob.png' && bobs?.parent?.id === root?.id, `Bob’s reply is posted by the app as “bob (via app)” with his picture, in the thread (createAsUser: ${bobs?.createAsUser})`)
 
 // 4. A reply in Linear reaches the board through the webhook (polling is every 2 min here).
 const sentAt = Date.now()

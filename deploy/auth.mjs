@@ -7,7 +7,8 @@ import { bridgeHooks } from './bridge-hooks.mjs'
 import { linearSignIn } from './linear-signin.mjs'
 
 const bridge = bridgeHooks({ provider: 'linear' })
-const signin = linearSignIn()
+// Signing in also lets the bridge post each person's comments to Linear as them.
+const signin = linearSignIn({ onTokens: (person, tokens) => bridge.saveLinearTokens(person, tokens) })
 
 /** @type {import('./auth-adapter.d.ts').AuthAdapter} */
 export default {

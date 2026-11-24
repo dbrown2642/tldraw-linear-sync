@@ -88,6 +88,8 @@ export class Bridge {
 		/** presence record ids already seen, per board */
 		this.seenPresence = new Map()
 		this.refusedLinks = new Set()
+		/** @type {Map<string, Linear>} Linear clients that post as a person, by email */
+		this.personClients = new Map()
 		/** @type {Set<string> | null} board ids tldraw office has, as of the last check */
 		this.existingBoards = null
 		this.lastPostAt = 0
@@ -181,6 +183,50 @@ export class Bridge {
 			},
 		}
 		return credential
+	}
+
+	/**
+	 * A person's Linear tokens from signing in (scope read + comments:create). Used only while
+	 * connected as the app; with an API key everything is posted as the key's owner.
+	 */
+	savePersonTokens(email, name, tokens) {
+		email = email.toLowerCase()
+		const isNew = !this.store.personTokens(email)
+		this.store.setPersonTokens(email, name, tokens)
+		this.personClients.delete(email)
+		if (isNew) this.store.log('info', `${name} allowed their board comments to be posted to Linear as them.`)
+	}
+
+	/** A Linear client that posts as this person, or null. */
+	personLinear(email) {
+		if (!email || !this.linear?.isApp || !this.oauth) return null
+		email = email.toLowerCase()
+		const cached = this.personClients.get(email)
+		if (cached) return cached
+		const tokens = this.store.personTokens(email)
+		if (!tokens) return null
+		const credential = {
+			tokens,
+			refresh: (refreshToken) => refreshTokens(this.oauth, refreshToken),
+			// Save only if these are still the person's current tokens (they may have signed in again).
+			onRefresh: (next) => {
+				if (this.store.personTokens(email)?.refreshToken === credential.tokens.refreshToken) this.store.setPersonTokens(email, null, next)
+			},
+		}
+		const client = this.makeLinear(credential)
+		this.personClients.set(email, client)
+		return client
+	}
+
+	/** Linear refused a person's tokens (revoked, or expired): post as the app until they sign in again. */
+	forgetPersonTokens(email, client, why) {
+		email = email.toLowerCase()
+		// They may have signed in again while this client was failing: keep the new tokens.
+		const failing = typeof client?.credential === 'object' ? client.credential.tokens.refreshToken : undefined
+		if (this.store.personTokens(email)?.refreshToken !== failing) return void this.personClients.delete(email)
+		this.store.deletePersonTokens(email)
+		this.personClients.delete(email)
+		this.store.log('warn', `Linear refused the permission ${email} gave to post as them (${why}). Their comments are posted by the app until they sign in again.`)
 	}
 
 	/** Connect with a personal API key. Throws a readable error if Linear refuses it. */
@@ -452,15 +498,17 @@ export class Bridge {
 			const known = owner && owner.email
 			return { name: known ? `${agent[1]} (${owner.name}'s agent)` : `${agent[1]} (agent)`, email: null }
 		}
+		// A sign-in id as a comment's author is a claim, not proof: tldraw stamps comments with a
+		// device id, so this only comes from a client that wrote it itself.
 		if (isSignInId(authorId)) {
 			const find = (d) => d.people.find((x) => x.id === authorId) ?? d.users.find((x) => x.id === authorId)
 			// Someone who signed in for the first time moments ago isn't in the cached list yet.
 			const p = find({ people, users }) ?? find(await this.office.directory({ maxAgeMs: 0 }))
 			const email = emailOf(authorId)
-			return { name: p?.name || this.linearUserByEmail(email)?.name || email || 'Someone', email }
+			return { name: p?.name || this.linearUserByEmail(email)?.name || email || 'Someone', email, viaDevice: false }
 		}
 		const device = this.store.device(authorId)
-		if (device) return { name: device.name, email: emailOf(device.person_id) }
+		if (device) return { name: device.name, email: emailOf(device.person_id), viaDevice: true }
 		// Unknown device: tldraw shows whatever name it chose for itself, which anyone can set.
 		const shown = users.find((u) => u.id === authorId)?.name
 		return { name: shown ? `${shown} (unverified)` : 'Someone', email: null }
@@ -511,12 +559,29 @@ export class Bridge {
 			if (root?.direction === 'to_linear' && root.status === 'pending') return // the thread's first comment goes first
 			parentId = thread.root_linear_id
 		}
-		const { body, createAsUser } = await this.linearBody(comment, client.records.get(row.thread_id), row.board_id, payload.root)
+		const { body, author, createAsUser, displayIconUrl } = await this.linearBody(comment, client.records.get(row.thread_id), row.board_id, payload.root)
 		const wait = this.lastPostAt + MIN_MS_BETWEEN_POSTS - this.now()
 		if (wait > 0) await new Promise((r) => setTimeout(r, wait))
 		this.lastPostAt = this.now()
+		const input = { id: row.linear_id, issueId: thread.issue_id, body, parentId }
 		try {
-			await this.linear.createComment({ id: row.linear_id, issueId: thread.issue_id, body, parentId, createAsUser })
+			// As the author themselves when they've allowed it; otherwise by the app, under their name.
+			const own = author.viaDevice ? this.personLinear(author.email) : null
+			let posted = false
+			if (own) {
+				try {
+					await own.createComment({ ...input, subscribe: true })
+					posted = true
+				} catch (e) {
+					// Network trouble or rate limits: try again later, as them. Anything else that Linear
+					// refused (permission, or the comment itself): post by the app instead, now.
+					if (e?.code === 'network' || e?.code === 'RATELIMITED' || (e?.status ?? 0) >= 500) throw e
+					// Only a refused token is forgotten (gql already tried refreshing it). A refusal of this
+					// one comment, e.g. an issue the person can't see, leaves their permission in place.
+					if (e?.isAuth) this.forgetPersonTokens(author.email, own, e.message)
+				}
+			}
+			if (!posted) await this.linear.createComment({ ...input, createAsUser, displayIconUrl })
 		} catch (e) {
 			// Maybe an earlier attempt worked and only the answer was lost. Ask, don't guess.
 			if (await this.linear.commentExists(row.linear_id)) return this.store.markDone(row.tldraw_id)
@@ -548,8 +613,10 @@ export class Bridge {
 		// comments appear as the key's owner, so the author is named in the text, unless it's them.
 		const poster = this.store.getJson('linear_account')?.viewer?.email?.toLowerCase()
 		const named = !this.linear.isApp && !(author.email && author.email === poster)
-		const createAsUser = this.linear.isApp ? author.name : undefined
-		if (!root) return { body: named ? `**${mdText(author.name)}:** ${text}` : text, createAsUser }
+		// The name and picture Linear shows for them elsewhere.
+		const linearUser = this.linearUserByEmail(author.email)
+		const as = this.linear.isApp ? { createAsUser: linearUser?.displayName || author.name, displayIconUrl: linearUser?.avatarUrl ?? undefined } : {}
+		if (!root) return { body: named ? `**${mdText(author.name)}:** ${text}` : text, author, ...as }
 		const name = `**${mdText(author.name)}**`
 		const board = this.store.board(boardId)
 		const where = `[${mdText(board?.name ?? 'a board')}](${boardLink(this.origin, boardId, thread)})`
@@ -561,7 +628,7 @@ export class Bridge {
 		const ownerEmail = owner && isSignInId(owner.userId) ? emailOf(owner.userId) : null
 		const ownerUser = ownerEmail && ownerEmail !== author.email ? this.linearUserByEmail(ownerEmail) : null
 		if (ownerUser && !backfill && !text.includes(ownerUser.url)) body += `\n\ncc ${ownerUser.url}`
-		return { body, createAsUser }
+		return { body, author, ...as }
 	}
 
 	// ---------- board links pasted into Linear ----------
@@ -636,8 +703,15 @@ export class Bridge {
 	async onWebhook(payload) {
 		this.lastWebhookAt = this.now()
 		if (payload.type === 'OAuthApp' && payload.action === 'revoked') {
-			this.store.log('error', 'The Linear app was uninstalled from the workspace. Reconnect Linear.')
-			;(this.jobs.linear ??= {}).lastError = new LinearError('Linear app access was revoked', { status: 401 })
+			// Also sent when one person revokes their own authorization: check the app's access first.
+			if (!this.linear?.isApp) return
+			try {
+				await this.linear.viewer()
+			} catch (e) {
+				if (!e?.isAuth) return
+				this.store.log('error', 'The Linear app was uninstalled from the workspace. Reconnect Linear.')
+				;(this.jobs.linear ??= {}).lastError = new LinearError('Linear app access was revoked', { status: 401 })
+			}
 			return
 		}
 		if (!this.linear) return
@@ -866,6 +940,7 @@ export class Bridge {
 			failed: this.store.failed().map((r) => ({ ...r, preview: this.preview(r) })),
 			events: this.store.events(),
 			topLevelToBoard: this.topLevelToBoard,
+			peopleWithTokens: this.store.peopleWithTokens(),
 			health: this.health(),
 		}
 	}

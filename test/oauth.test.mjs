@@ -161,6 +161,38 @@ describe('sign in with Linear', () => {
 		const res = await signin.middleware({ request: new Request(`http://office/login/callback?code=c&state=${state}`, { headers: { cookie: `linear_signin_state=${state}` } }), origin: 'http://office', signIn: () => new Response() })
 		assert.equal(res.status, 403)
 	})
+	it('with onTokens, asks to comment as the person and hands their tokens over', async () => {
+		let asked = null
+		globalThis.fetch = async (url) =>
+			String(url).endsWith('/token')
+				? new Response(JSON.stringify({ access_token: 't', refresh_token: 'r', expires_in: 60, scope: ['read', 'comments:create'] }))
+				: new Response(JSON.stringify({ data: { viewer: { name: 'Alice', email: 'Alice@X.test', active: true }, organization: { urlKey: 'acme' } } }))
+		const got = []
+		const signin = linearSignIn({ workspace: 'acme', apiUrl: 'http://x/graphql', env, onTokens: async (person, tokens) => void got.push({ person, tokens }) })
+		const start = await signin.middleware({ request: new Request('http://office/login'), origin: 'http://office', signIn: () => null })
+		asked = new URL(start.headers.get('location')).searchParams.get('scope')
+		const state = new URL(start.headers.get('location')).searchParams.get('state')
+		let signedIn = false
+		await signin.middleware({ request: new Request(`http://office/login/callback?code=c&state=${state}`, { headers: { cookie: `linear_signin_state=${state}` } }), origin: 'http://office', signIn: () => ((signedIn = true), new Response()) })
+		assert.equal(asked, 'read,comments:create')
+		assert.equal(signedIn, true)
+		assert.deepEqual(got.map((g) => [g.person.email, g.tokens.accessToken, g.tokens.refreshToken]), [['alice@x.test', 't', 'r']])
+	})
+	it('still signs the person in when handing the tokens over fails', async () => {
+		globalThis.fetch = async (url) =>
+			String(url).endsWith('/token')
+				? new Response(JSON.stringify({ access_token: 't', expires_in: 60, scope: 'read comments:create' }))
+				: new Response(JSON.stringify({ data: { viewer: { name: 'Alice', email: 'a@x.test', active: true }, organization: { urlKey: 'acme' } } }))
+		const signin = linearSignIn({ workspace: 'acme', apiUrl: 'http://x/graphql', env, onTokens: async () => { throw new Error('bridge down') } })
+		const start = await signin.middleware({ request: new Request('http://office/login'), origin: 'http://office', signIn: () => null })
+		const state = new URL(start.headers.get('location')).searchParams.get('state')
+		let signedIn = false
+		const orig = console.error
+		console.error = () => {}
+		await signin.middleware({ request: new Request(`http://office/login/callback?code=c&state=${state}`, { headers: { cookie: `linear_signin_state=${state}` } }), origin: 'http://office', signIn: () => ((signedIn = true), new Response()) })
+		console.error = orig
+		assert.equal(signedIn, true)
+	})
 	it('refuses a callback with an unknown state', async () => {
 		const signin = linearSignIn({ workspace: 'acme', apiUrl: 'http://x/graphql', env })
 		const res = await signin.middleware({ request: new Request('http://office/login/callback?code=c&state=forged'), origin: 'http://office', signIn: () => null })

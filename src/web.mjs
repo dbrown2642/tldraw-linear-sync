@@ -92,6 +92,20 @@ export function startWeb({ bridge, port, secret, oauth, webhookSecret }) {
 			return
 		}
 
+		// From the sign-in module (tldraw office process), never proxied from outside: see bridge-hooks.mjs.
+		if (url.pathname === '/person-token' && req.method === 'POST') {
+			let b
+			try {
+				b = JSON.parse(await readBody(req))
+			} catch {
+				return send(400, 'Bad request', 'text/plain')
+			}
+			const t = b?.tokens
+			if (typeof b?.email !== 'string' || !b.email.includes('@') || typeof t?.accessToken !== 'string' || typeof t?.expiresAt !== 'number') return send(400, 'Bad request', 'text/plain')
+			bridge.savePersonTokens(b.email, String(b.name ?? b.email), t)
+			return send(204, '', 'text/plain')
+		}
+
 		let person
 		try {
 			person = JSON.parse(String(req.headers['x-office-person']))
@@ -201,6 +215,7 @@ function page(st, person, { oauth, notice, error }) {
 	const count = (status) => st.counts.filter((c) => c.status === status).reduce((n, c) => n + c.n, 0)
 	const h = st.health
 	const email = person.id?.includes('@') ? person.id.slice(person.id.indexOf(':') + 1) : null
+	const postsAsSelf = Boolean(email && st.peopleWithTokens.includes(email.toLowerCase()))
 
 	const connectSection = !mayChange
 		? `<p>Not connected. ${person.adminsExist ? 'A server admin' : 'Any signed-in user'} can connect it.</p>`
@@ -229,6 +244,7 @@ function page(st, person, { oauth, notice, error }) {
 				<dt>Last board to Linear</dt><dd>${relative(h.lastToLinear)}</dd>
 				<dt>Last Linear to board</dt><dd>${relative(h.lastToBoard)}</dd>
 				<dt>Last Linear check</dt><dd>${relative(h.lastLinearCheck)}</dd>
+				${a.kind === 'app' && email ? `<dt>Your comments in Linear</dt><dd>${postsAsSelf ? 'Posted as you' : 'Posted by the app, labelled with your name. To post them as yourself, sign out and sign in again, and allow commenting.'}</dd>` : ''}
 				${manager ? `<dt>Comments</dt><dd>${count('done')} synced, ${count('pending')} waiting, ${count('failed')} failed</dd>` : ''}
 			</dl>
 			${mayChange ? `<form method="post" action="/linear/disconnect" onsubmit="return confirm('Disconnect Linear? Nothing is synced until it is connected again.')"><button class="secondary">Disconnect</button></form>` : ''}
@@ -327,7 +343,7 @@ nav { font-size:14px; color:var(--muted) } form.inline { display:inline } button
 @media (max-width:600px) { table { display:block; overflow-x:auto } }
 </style></head>
 <body><main>
-<header><h1>Linear sync</h1><nav>Signed in as ${esc(person.name)}${email ? ` (${esc(email)})` : ''} · <form method="post" action="/auth/sign-out" class="inline"><button class="link">Sign out</button></form> · <a href="/">Files</a></nav></header>
+<header><h1>Linear sync</h1><nav>Signed in as ${esc(person.name)}${email && email !== person.name ? ` (${esc(email)})` : ''} · <form method="post" action="/auth/sign-out" class="inline"><button class="link">Sign out</button></form> · <a href="/">Files</a></nav></header>
 ${notice ? `<p class="message" role="status">${esc(notice)}</p>` : ''}
 ${error ? `<p class="message error" role="alert">${esc(error)}</p>` : ''}
 ${statusSection}

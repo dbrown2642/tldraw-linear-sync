@@ -1,5 +1,6 @@
-// Sign in to tldraw office with Linear (OAuth, actor=user, scope read). Only members of one
-// Linear workspace are admitted. People are identified as provider "linear" + their email, so
+// Sign in to tldraw office with Linear (OAuth, actor=user). Only members of one Linear workspace
+// are admitted. With `onTokens`, sign-in also asks permission to post comments as the person, and
+// hands their tokens to `onTokens` (the bridge keeps them; this process doesn't). People are identified as provider "linear" + their email, so
 // switching to another sign-in method later makes everyone a new person in tldraw office.
 //
 // Used by deploy/auth.mjs:
@@ -23,14 +24,16 @@ const page = (title, text, status) =>
 	)
 
 /**
- * @param {{ workspace?: string, apiUrl?: string, env?: NodeJS.ProcessEnv }} options
+ * @param {{ workspace?: string, apiUrl?: string, env?: NodeJS.ProcessEnv,
+ *   onTokens?: (person: { email: string, name: string }, tokens: import('./linear-oauth.mjs').Tokens) => Promise<void> }} options
  *   workspace: the Linear workspace URL key (linear.app/<key>) whose members may sign in.
  */
-export function linearSignIn({ workspace = process.env.LINEAR_WORKSPACE, apiUrl = process.env.LINEAR_API_URL ?? 'https://api.linear.app/graphql', env = process.env } = {}) {
+export function linearSignIn({ workspace = process.env.LINEAR_WORKSPACE, apiUrl = process.env.LINEAR_API_URL ?? 'https://api.linear.app/graphql', env = process.env, onTokens } = {}) {
 	const config = oauthConfig(env)
 	if (!config) throw new Error('Sign in with Linear needs LINEAR_CLIENT_ID and LINEAR_CLIENT_SECRET.')
 	if (!workspace) throw new Error('Sign in with Linear needs LINEAR_WORKSPACE (the workspace URL key, as in linear.app/<key>).')
 	const pending = new PendingAuth()
+	const scope = onTokens ? 'read,comments:create' : 'read'
 
 	async function whoIs(accessToken) {
 		const res = await fetch(apiUrl, {
@@ -58,7 +61,7 @@ export function linearSignIn({ workspace = process.env.LINEAR_WORKSPACE, apiUrl 
 				return new Response(null, {
 					status: 302,
 					headers: {
-						location: authorizeUrl(config, { redirectUri: origin + CALLBACK, scope: 'read', state, challenge, actor: 'user' }),
+						location: authorizeUrl(config, { redirectUri: origin + CALLBACK, scope, state, challenge, actor: 'user' }),
 						'set-cookie': `${STATE_COOKIE}=${state}; Path=${CALLBACK}; Max-Age=600; HttpOnly; SameSite=Lax${secure}`,
 					},
 				})
@@ -69,9 +72,9 @@ export function linearSignIn({ workspace = process.env.LINEAR_WORKSPACE, apiUrl 
 				const started = pending.take(state)
 				if (!started) return page('Sign-in expired', 'The sign-in request expired or was already used.', 400)
 				if (url.searchParams.get('error')) return page('Sign-in cancelled', 'Linear did not authorize the sign-in.', 400)
-				let person
+				let person, tokens
 				try {
-					const tokens = await exchangeCode(config, { code: url.searchParams.get('code') ?? '', redirectUri: origin + CALLBACK, verifier: started.verifier })
+					tokens = await exchangeCode(config, { code: url.searchParams.get('code') ?? '', redirectUri: origin + CALLBACK, verifier: started.verifier })
 					person = await whoIs(tokens.accessToken)
 				} catch (e) {
 					console.error('[linear sign-in]', e)
@@ -81,6 +84,11 @@ export function linearSignIn({ workspace = process.env.LINEAR_WORKSPACE, apiUrl 
 				if (!person.active) return page('Not allowed', 'This Linear account is deactivated.', 403)
 				if (person.guest) return page('Not allowed', 'Linear guest accounts cannot sign in.', 403)
 				if (!person.email) return page('Not allowed', 'This Linear account has no email address.', 403)
+				// Linear grants all or nothing; an answer without a scope list means what was asked.
+				if (onTokens && (!tokens.scope || tokens.scope.split(/[ ,]/).includes('comments:create'))) {
+					// Sign-in doesn't depend on this: without the tokens, the person's comments are posted by the app.
+					await onTokens({ email: person.email.toLowerCase(), name: person.name }, tokens).catch((e) => console.error('[linear sign-in] passing tokens to the bridge failed:', e.message))
+				}
 				return signIn({ provider: 'linear', userId: person.email.toLowerCase(), name: person.name }, started.returnTo)
 			}
 			return null

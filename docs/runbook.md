@@ -33,12 +33,13 @@ Comments that cannot be delivered wait in the bridge's outbox and are retried, w
 | "Not connected to board …" | If tldraw office was just upgraded, roll back (see [Upgrading tldraw office](#upgrading-tldraw-office)). Otherwise restart the bridge. |
 | "The oldest waiting comment has waited …" | The **Waiting** table lists each comment and its last error. Click **Retry now**. If the error persists, send it to the maintainer. |
 | "… moved to Failed" | The **Failed** table lists the errors. Resolve the cause (e.g. a deleted issue, revoked access), then click **Retry failed and waiting comments**. |
+| Someone's comments appear as "<name> (via tldraw office)" instead of from their own account | On `/linear`, **Your comments in Linear** shows which applies to them. They sign out and sign in again, and approve commenting. The Activity log notes when Linear refused someone's permission. |
 | Healthy, but a comment did not sync | Check **Linked boards**. Only linked boards sync, and resolved threads are not copied when a board is first linked. If the board is linked, report the board link and the time of the comment. |
 
 ## Shipping a fix
 
 1. The fix lands in the repository with a test that reproduces the problem, and CI passes.
-2. Copy the repository to the server, then run `sudo deploy/setup.sh` from it. Saved settings are reused.
+2. Copy the committed code to the server (`git archive`, as in [deploy.md](deploy.md#4-install)), then run `sudo deploy/setup.sh` from it. Saved settings are reused.
 3. Check that `/linear` shows "Healthy".
 
 To roll back, run `setup.sh` from the previous version.
@@ -71,6 +72,7 @@ Board edits made after the backup are lost. Comments made after the backup are s
 
 ## Known limitations
 
+- tldraw office does not verify who wrote a comment: the browser sets the author (a device id), and the bridge matches devices to sign-ins by timing. A signed-in person who deliberately copies a colleague's device id can make a board comment appear as theirs, on the board and, if the colleague allowed posting as themselves, from the colleague's own Linear account.
 - Removing a board's link from an issue does not unlink the board. Paste the link into another issue, or put an issue identifier in the board name.
 - A board copied with its record ids intact (for example exported and imported again) is treated as the original.
 - After a restore, a link in an issue description counts as pasted at restore time, so it can take precedence over a link pasted in a comment more recently.

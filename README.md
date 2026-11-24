@@ -19,7 +19,7 @@ Copies comment threads between tldraw office boards and Linear issues, in both d
   - Replies to a synced thread are added to the board thread.
   - Top-level comments on the issue stay in Linear, unless an admin turns on "Copy new top-level comments on a linked issue to the board" on `/linear`. Then each becomes a thread pinned above and to the left of the board's content.
 - **Authors.**
-  - Connected as the Linear app, comments appear in Linear as "<author> (via <app>)".
+  - Connected as the Linear app, a comment is posted by its author's own Linear account if they allowed it when signing in with Linear; they are then subscribed to the issue. Otherwise the app posts it as "<Linear display name> (via <app>)" with their Linear picture. If Linear later refuses a person's permission (revoked or expired), their comments are posted by the app until they sign in again.
   - Connected with an API key, they are posted as the key's owner, with the author's name in bold.
 - **Not synced:** unlinked boards; resolved threads when a board is first linked; Linear comments made before the board was linked; edits, deletions, reactions, resolving, attachments.
 

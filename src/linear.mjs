@@ -66,7 +66,8 @@ export class Linear {
 					next = await c.refresh(c.tokens.refreshToken)
 				} catch (e) {
 					// 400/401 from the token endpoint: the refresh token expired (30 days) or was revoked.
-					throw e.status === 401 ? new LinearError(`${e.message}. Reconnect Linear.`, { status: 401 }) : e
+					// Anything else (unreachable, 5xx) is temporary: retry later.
+					throw e.status === 401 ? new LinearError(`${e.message}. Reconnect Linear.`, { status: 401 }) : new LinearError(e.message, { code: 'network' })
 				}
 				c.onRefresh(next)
 				c.tokens = next
@@ -142,7 +143,7 @@ export class Linear {
 	async users() {
 		return this.all(
 			'Users',
-			`query Users($after: String) { users(first: 250, after: $after) { nodes { id name displayName email url active } pageInfo { hasNextPage endCursor } } }`,
+			`query Users($after: String) { users(first: 250, after: $after) { nodes { id name displayName email url avatarUrl active } pageInfo { hasNextPage endCursor } } }`,
 			{},
 			(d) => d.users
 		)
@@ -182,17 +183,25 @@ export class Linear {
 
 	/**
 	 * Create a comment with a client-chosen id, so a retry can't post it twice. Connected as an
-	 * app, `createAsUser` shows it as "<createAsUser> (via <app>)".
+	 * app, `createAsUser` shows it as "<createAsUser> (via <app>)", with `displayIconUrl` as the
+	 * picture. `subscribe`: the poster follows the issue afterwards, as when commenting in Linear.
+	 * @param {{ id: string, issueId: string, body: string, parentId?: string, createAsUser?: string,
+	 *   displayIconUrl?: string, subscribe?: boolean }} input
 	 */
-	async createComment({ id, issueId, body, parentId, createAsUser }) {
+	async createComment({ id, issueId, body, parentId, createAsUser, displayIconUrl, subscribe = false }) {
 		const d = await this.gql(
 			'CommentCreate',
 			`mutation CommentCreate($input: CommentCreateInput!) {
 				commentCreate(input: $input) { success comment { id url } }
 			}`,
-			// doNotSubscribeToIssue: with an API key, comments are posted as the key's owner, who
+			// Not subscribing by default: with an API key, comments are posted as the key's owner, who
 			// shouldn't end up subscribed to every issue the bridge writes on.
-			{ input: { id, issueId, body, doNotSubscribeToIssue: true, ...(parentId && { parentId }), ...(this.isApp && createAsUser && { createAsUser }) } }
+			{
+				input: {
+					id, issueId, body, doNotSubscribeToIssue: !subscribe, ...(parentId && { parentId }),
+					...(this.isApp && createAsUser && { createAsUser, ...(displayIconUrl && { displayIconUrl }) }),
+				},
+			}
 		)
 		return d.commentCreate.comment
 	}

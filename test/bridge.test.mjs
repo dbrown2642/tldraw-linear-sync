@@ -58,7 +58,7 @@ class FakeLinear {
 	}
 	async addBoardCard() {}
 	async users() {
-		return [{ email: 'alice@x.test', url: 'https://linear.app/x/profiles/alice', displayName: 'alice', name: 'Alice' }]
+		return [{ email: 'alice@x.test', url: 'https://linear.app/x/profiles/alice', displayName: 'alice', name: 'Alice', avatarUrl: 'https://avatars.test/alice.png' }]
 	}
 	async teams() {
 		return [{ key: 'ENG' }]
@@ -340,6 +340,136 @@ describe('pasted board links via webhook', () => {
 		t.store.addComment({ tldraw_id: 'comment:x', linear_id: 'L-mine', thread_id: 'comment-thread:x', board_id: BOARD, direction: 'to_linear', payload: {}, created_at: 1 })
 		await deliver({ type: 'Comment', action: 'create', data: { id: 'L-mine', issueId: ISSUE.id, body: `On [b](${ORIGIN}/f/${BOARD})` } })
 		assert.equal(scans, 2, 'the bridge’s own comments link to boards; they don’t trigger a check')
+	})
+})
+
+describe('posting as the author', () => {
+	const asApp = async (t) => {
+		t.store.bindDevice('dev1', 'dev:alice@x.test', 'Alice')
+		t.linear.isApp = true
+		t.bridge.oauth = { clientId: 'id', clientSecret: 's', tokenUrl: 'http://x/token', authorizeUrl: 'http://x/authorize' }
+		await t.bridge.refreshLinearUsers()
+	}
+	const personFake = (t, { fail } = {}) => {
+		const posted = []
+		t.bridge.makeLinear = (credential) => ({
+			isApp: true,
+			credential,
+			async createComment(c) {
+				if (fail) throw fail
+				posted.push(c)
+				t.linear.comments.push(c)
+			},
+		})
+		return posted
+	}
+	const tokens = { accessToken: 'a', refreshToken: 'r', expiresAt: Date.now() + 3600_000, scope: 'read comments:create' }
+
+	it('posts with the author’s own Linear account when they allowed it, subscribing them', async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1, { authorId: 'dev1' })] })
+		await asApp(t)
+		const posted = personFake(t)
+		t.bridge.savePersonTokens('Alice@x.test', 'Alice', tokens)
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await t.drain()
+		assert.equal(posted.length, 1)
+		assert.equal(posted[0].createAsUser, undefined)
+		assert.equal(posted[0].subscribe, true)
+		assert.ok(!posted[0].body.includes('**Alice'), 'no name in the text')
+	})
+
+	it('otherwise posts by the app with their Linear display name and picture', async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1, { authorId: 'dev1' })] })
+		await asApp(t)
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await t.drain()
+		assert.equal(t.linear.comments[0].createAsUser, 'alice')
+		assert.equal(t.linear.comments[0].displayIconUrl, 'https://avatars.test/alice.png')
+	})
+
+	it('falls back to the app at once when Linear refuses the person’s permission, and forgets it', async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1, { authorId: 'dev1' })] })
+		await asApp(t)
+		const err = Object.assign(new Error('Authentication required'), { isAuth: true, status: 401 })
+		personFake(t, { fail: err })
+		t.bridge.savePersonTokens('alice@x.test', 'Alice', tokens)
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await t.drain()
+		assert.equal(t.linear.comments.length, 1)
+		assert.equal(t.linear.comments[0].createAsUser, 'alice')
+		assert.equal(t.store.personTokens('alice@x.test'), null)
+		assert.equal(t.store.comment('comment:a').status, 'done')
+	})
+
+	it('retries as the person after a network failure instead of switching to the app', async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1, { authorId: 'dev1' })] })
+		await asApp(t)
+		personFake(t, { fail: Object.assign(new Error('Can’t reach Linear'), { code: 'network' }) })
+		t.bridge.savePersonTokens('alice@x.test', 'Alice', tokens)
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await t.drain()
+		assert.equal(t.linear.comments.length, 0)
+		assert.equal(t.store.comment('comment:a').status, 'pending')
+		assert.ok(t.store.personTokens('alice@x.test'), 'still allowed')
+	})
+
+	it('never posts as a person for a comment that merely claims their sign-in id as its author', async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1, { authorId: 'linear:alice@x.test' })] })
+		await asApp(t)
+		const posted = personFake(t)
+		t.bridge.savePersonTokens('alice@x.test', 'Alice', tokens)
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await t.drain()
+		assert.equal(posted.length, 0)
+		assert.equal(t.linear.comments[0].createAsUser, 'alice')
+	})
+
+	it('keeps the person’s permission when Linear refuses only this comment', async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1, { authorId: 'dev1' })] })
+		await asApp(t)
+		personFake(t, { fail: Object.assign(new Error('Forbidden'), { status: 403, code: 'FORBIDDEN' }) })
+		t.bridge.savePersonTokens('alice@x.test', 'Alice', tokens)
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await t.drain()
+		assert.equal(t.linear.comments[0].createAsUser, 'alice', 'posted by the app this time')
+		assert.ok(t.store.personTokens('alice@x.test'), 'still allowed')
+	})
+
+	it('doesn’t forget tokens the person saved by signing in again while an old client was failing', () => {
+		const t = setup()
+		t.bridge.savePersonTokens('alice@x.test', 'Alice', { ...tokens, refreshToken: 'new' })
+		t.bridge.forgetPersonTokens('alice@x.test', { credential: { tokens: { ...tokens, refreshToken: 'old' } } }, 'revoked')
+		assert.equal(t.store.personTokens('alice@x.test')?.refreshToken, 'new')
+	})
+
+	it('with an API key, ignores people’s tokens: everything is posted as the key’s owner', async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1, { authorId: 'dev1' })] })
+		const posted = personFake(t)
+		t.bridge.savePersonTokens('alice@x.test', 'Alice', tokens)
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await t.drain()
+		assert.equal(posted.length, 0)
+		assert.equal(t.linear.comments.length, 1)
+	})
+
+	it('a revocation webhook only flags the app when the app itself lost access', async () => {
+		const t = setup()
+		await asApp(t)
+		t.linear.viewer = async () => ({ id: 'app' })
+		await t.bridge.onWebhook({ type: 'OAuthApp', action: 'revoked', data: {} })
+		assert.equal(t.bridge.jobs.linear?.lastError ?? null, null, 'one person revoking their own authorization is not an outage')
+		t.linear.viewer = async () => {
+			throw Object.assign(new Error('revoked'), { isAuth: true })
+		}
+		await t.bridge.onWebhook({ type: 'OAuthApp', action: 'revoked', data: {} })
+		assert.ok(t.bridge.jobs.linear?.lastError?.isAuth)
 	})
 })
 

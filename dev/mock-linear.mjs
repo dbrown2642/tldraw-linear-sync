@@ -20,7 +20,7 @@ const users = [
 	{ id: 'u-alice', name: 'Alice Test', displayName: 'alice', email: 'alice@example.test', active: true },
 	{ id: 'u-bob', name: 'Bob Test', displayName: 'bob', email: 'bob@example.test', active: true },
 	{ id: 'u-dana', name: 'Dana Linear-only', displayName: 'dana', email: 'dana@example.test', active: true },
-].map((u) => ({ ...u, url: `https://linear.app/${org.urlKey}/profiles/${u.displayName}` }))
+].map((u) => ({ ...u, url: `https://linear.app/${org.urlKey}/profiles/${u.displayName}`, avatarUrl: `https://avatars.example.test/${u.displayName}.png` }))
 const appUser = { id: 'u-app', name: 'tldraw (mock app)', displayName: 'tldraw', email: null, active: true }
 const teams = [{ id: 't-eng', key: 'ENG', name: 'Engineering' }]
 const issues = [1, 2, 3].map((n) => ({ id: `i-eng-${n}`, identifier: `ENG-${n}`, title: `Mock ticket ${n}`, url: `https://linear.app/acme/issue/ENG-${n}` }))
@@ -28,9 +28,9 @@ const issueOf = (id) => issues.find((i) => i.id === id)
 const comments = []
 const attachments = []
 const calls = []
-const codes = new Map() // code -> { email, actor, challenge, redirectUri }
-const tokens = new Map() // access token -> { email, actor, expires }
-const refreshes = new Map() // refresh token -> { email, actor }
+const codes = new Map() // code -> { email, actor, scope, challenge, redirectUri }
+const tokens = new Map() // access token -> { email, actor, scope, expires }
+const refreshes = new Map() // refresh token -> { email, actor, scope }
 let appInstalled = false
 
 const empty = { hasNextPage: false, endCursor: null }
@@ -60,15 +60,16 @@ const handlers = {
 		if (comments.some((c) => c.id === input.id)) throw new Error('Comment with this id already exists')
 		if (input.parentId && !comments.some((c) => c.id === input.parentId)) throw new Error('Parent comment not found')
 		if (input.createAsUser && who !== appUser) throw new Error('createAsUser requires an app actor')
-		const c = add({ id: input.id, issueId: input.issueId, body: input.body, parentId: input.parentId, user: who, createAsUser: input.createAsUser })
+		if (who.scope && !who.scope.includes('comments:create') && who !== appUser) throw Object.assign(new Error('Insufficient scope'), { code: 'FORBIDDEN' })
+		const c = add({ id: input.id, issueId: input.issueId, body: input.body, parentId: input.parentId, user: who, createAsUser: input.createAsUser, displayIconUrl: input.displayIconUrl, subscribed: !input.doNotSubscribeToIssue })
 		return { commentCreate: { success: true, comment: { id: c.id, url: `https://linear.app/acme/comment/${c.id}` } } }
 	},
 }
 
-function add({ id = randomUUID(), issueId, body, parentId, user, createAsUser }) {
+function add({ id = randomUUID(), issueId, body, parentId, user, createAsUser, displayIconUrl, subscribed }) {
 	const c = {
 		id, body, createdAt: new Date().toISOString(), parent: parentId ? { id: parentId } : null, issue: { id: issueId },
-		user: { id: user.id, name: user.name, email: user.email }, ...(createAsUser && { createAsUser }),
+		user: { id: user.id, name: user.name, email: user.email }, ...(createAsUser && { createAsUser, displayIconUrl }), ...(subscribed && { subscribed }),
 	}
 	comments.push(c)
 	sendWebhook(c)
@@ -90,16 +91,18 @@ function identify(authorization = '') {
 	if (authorization === 'lin_api_mock') return users[0]
 	const t = tokens.get(authorization.replace(/^Bearer /, ''))
 	if (!t || t.expires < Date.now()) return null
-	return t.actor === 'app' ? appUser : users.find((u) => u.email === t.email)
+	if (t.actor === 'app') return appUser
+	const u = users.find((x) => x.email === t.email)
+	return u && { ...u, scope: t.scope }
 }
 
-function issueTokens(email, actor) {
+function issueTokens(email, actor, scope = 'read') {
 	const access = `tok-${randomUUID()}`
 	const refresh = `ref-${randomUUID()}`
-	tokens.set(access, { email, actor, expires: Date.now() + TOKEN_TTL * 1000 })
-	refreshes.set(refresh, { email, actor })
+	tokens.set(access, { email, actor, scope, expires: Date.now() + TOKEN_TTL * 1000 })
+	refreshes.set(refresh, { email, actor, scope })
 	if (actor === 'app') appInstalled = true
-	return { access_token: access, token_type: 'Bearer', expires_in: TOKEN_TTL, scope: 'read', refresh_token: refresh }
+	return { access_token: access, token_type: 'Bearer', expires_in: TOKEN_TTL, scope: scope.split(','), refresh_token: refresh }
 }
 
 const esc = (t) => String(t).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
@@ -130,7 +133,7 @@ const server = createServer((req, res) => {
 			if (q.get('client_id') !== CLIENT_ID || q.get('code_challenge_method') !== 'S256') return json(400, { error: 'invalid_request' })
 			const choices = users.filter((u) => u.id !== 'u-dana').map((u) => {
 				const code = randomUUID()
-				codes.set(code, { email: u.email, actor: q.get('actor') ?? 'user', challenge: q.get('code_challenge'), redirectUri: q.get('redirect_uri') })
+				codes.set(code, { email: u.email, actor: q.get('actor') ?? 'user', scope: q.get('scope') ?? 'read', challenge: q.get('code_challenge'), redirectUri: q.get('redirect_uri') })
 				const back = new URL(q.get('redirect_uri') ?? '')
 				back.search = new URLSearchParams({ code, state: q.get('state') ?? '' }).toString()
 				return `<li><a href="${esc(back)}">Approve as ${esc(u.name)}</a></li>`
@@ -146,13 +149,13 @@ const server = createServer((req, res) => {
 				codes.delete(f.get('code') ?? '')
 				const verified = c && createHash('sha256').update(f.get('code_verifier') ?? '').digest('base64url') === c.challenge
 				if (!verified || c.redirectUri !== f.get('redirect_uri')) return json(400, { error: 'invalid_grant' })
-				return json(200, issueTokens(c.email, c.actor))
+				return json(200, issueTokens(c.email, c.actor, c.scope))
 			}
 			if (f.get('grant_type') === 'refresh_token') {
 				const r = refreshes.get(f.get('refresh_token') ?? '')
 				refreshes.delete(f.get('refresh_token') ?? '') // rotated: each refresh token works once
 				if (!r) return json(400, { error: 'invalid_grant' })
-				return json(200, issueTokens(r.email, r.actor))
+				return json(200, issueTokens(r.email, r.actor, r.scope))
 			}
 			return json(400, { error: 'unsupported_grant_type' })
 		}
@@ -165,7 +168,7 @@ const server = createServer((req, res) => {
 		try {
 			json(200, { data: handler(variables ?? {}, who) })
 		} catch (e) {
-			json(200, { errors: [{ message: e.message }] })
+			json(200, { errors: [{ message: e.message, ...(e.code && { extensions: { code: e.code } }) }] })
 		}
 	})
 })

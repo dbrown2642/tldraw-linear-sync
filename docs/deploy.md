@@ -29,17 +29,19 @@ Comments brings replies made in Linear to the board within seconds. Issues and I
 
 Record the **client ID**, **client secret**, and **webhook signing secret**.
 
-The first callback URL is for signing in to tldraw office. The second is for connecting the bridge. The bridge requests the scopes `read`, `comments:create` and `issues:create`. Sign-in requests `read` only.
+The first callback URL is for signing in to tldraw office. The second is for connecting the bridge. The bridge requests the scopes `read`, `comments:create` and `issues:create`. Sign-in requests `read` and `comments:create`: each person's comments are then posted by their own Linear account. The bridge stores each person's Linear tokens in its database (`/var/lib/tldraw-linear-bridge`, readable only by the bridge's user); tldraw office does not keep them.
 
 ## 4. Install
 
-Copy the repository to the server and run the setup script:
+Copy the committed code to the server (not the working folder: it can contain local data and keys), then run the setup script:
 
 ```sh
-scp -r tldraw-linear-sync ubuntu@office.example.com:
+git -C tldraw-linear-sync archive --format=tar.gz -o tldraw-linear-sync.tar.gz main
+scp tldraw-linear-sync.tar.gz ubuntu@office.example.com:
 ssh ubuntu@office.example.com
-cd tldraw-linear-sync
-sudo DOMAIN=office.example.com LINEAR_WORKSPACE=example \
+mkdir -p tldraw-linear-sync && tar -xzf tldraw-linear-sync.tar.gz -C tldraw-linear-sync && cd tldraw-linear-sync
+# The leading space keeps the command, with its secrets, out of the shell history.
+ sudo DOMAIN=office.example.com LINEAR_WORKSPACE=example \
      LINEAR_CLIENT_ID=… LINEAR_CLIENT_SECRET=… LINEAR_WEBHOOK_SECRET=… \
      ADMIN_EMAILS=you@example.com deploy/setup.sh
 ```

@@ -127,6 +127,19 @@ export function bridgeHooks({
 	}
 
 	return {
+		/**
+		 * Give the bridge a person's Linear tokens (from signing in), so their comments are posted as
+		 * them. Only the bridge stores them.
+		 */
+		async saveLinearTokens(person, tokens) {
+			const res = await fetch(`${bridgeUrl}/person-token`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', 'x-bridge-secret': secret ?? '' },
+				body: JSON.stringify({ email: person.email, name: person.name, tokens }),
+				signal: AbortSignal.timeout(5_000),
+			})
+			if (!res.ok) throw new Error(`the bridge answered ${res.status}`)
+		},
 		/** Returns the bridge's identity for its own requests, else null. */
 		getUser({ request, ip }) {
 			return isBridge(request, ip) ? bridgePerson : null
