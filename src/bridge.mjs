@@ -489,6 +489,13 @@ export class Bridge {
 		}, DEVICE_WINDOW_MS)
 	}
 
+	/** A signed-in person reported that this browser (tldraw device id) is theirs. */
+	claimDevice(deviceId, person) {
+		if (this.store.bindDevice(deviceId, person.id, person.name) === 'conflict') {
+			this.store.log('warn', `A browser was used by more than one person; comments from it are attributed to "Someone".`)
+		}
+	}
+
 	/** { name, email } for a tldraw author id. `email` is set only when the identity is verified. */
 	async authorOf(authorId) {
 		const { people, users } = await this.office.directory()

@@ -8,7 +8,9 @@ import { linearSignIn } from './linear-signin.mjs'
 
 const bridge = bridgeHooks({ provider: 'linear' })
 // Signing in also lets the bridge post each person's comments to Linear as them.
-const signin = linearSignIn({ onTokens: (person, tokens) => bridge.saveLinearTokens(person, tokens) })
+// After sign-in, the browser names itself with the person's Linear username and reports its tldraw id,
+// so the bridge knows whose comments come from it.
+const signin = linearSignIn({ onTokens: (person, tokens) => bridge.saveLinearTokens(person, tokens), deviceReportPath: '/linear/device' })
 
 /** @type {import('./auth-adapter.d.ts').AuthAdapter} */
 export default {

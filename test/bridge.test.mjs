@@ -224,6 +224,16 @@ describe('more failure cases', () => {
 		assert.ok(!posted.includes('cc '), 'no cc for history')
 	})
 
+	it('trusts a browser that a signed-in person reported as theirs, unless someone else reports it too', async () => {
+		const t = await linked([])
+		t.bridge.claimDevice('dev1', { id: 'dev:alice@x.test', name: 'alice' })
+		assert.equal(t.store.device('dev1').person_id, 'dev:alice@x.test')
+		t.bridge.claimDevice('dev1', { id: 'dev:alice@x.test', name: 'alice' })
+		assert.equal(t.store.device('dev1').person_id, 'dev:alice@x.test')
+		t.bridge.claimDevice('dev1', { id: 'dev:bob@x.test', name: 'bob' })
+		assert.equal(t.store.device('dev1'), null)
+	})
+
 	it('won’t match a device when someone without a sign-in joined at the same moment', async () => {
 		const t = await linked([])
 		t.connections = [{ boardId: BOARD, person: { id: 'dev:alice@x.test', name: 'Alice' }, at: Date.now() }, { boardId: BOARD, person: null, at: Date.now() }]

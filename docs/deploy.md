@@ -64,7 +64,7 @@ The status shows "Healthy" within a minute.
 
 ## 7. People
 
-People open `https://office.example.com` in a browser, or in the desktop app choose **Join server** and enter the same address. They sign in with Linear.
+People open `https://office.example.com` in a browser, or in the desktop app choose **Join server** and enter the same address. They sign in with Linear. In tldraw office they appear under their Linear username, as on their Linear comments; signing in sets the browser's display name to it.
 
 ## Locations on the server
 

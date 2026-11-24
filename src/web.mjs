@@ -144,6 +144,17 @@ export function startWeb({ bridge, port, secret, oauth, webhookSecret }) {
 				return back('notice', 'Connected.')
 			}
 
+			// From the page shown right after signing in: this browser's tldraw id belongs to this person.
+			if (req.method === 'POST' && url.pathname === '/linear/device') {
+				let deviceId
+				try {
+					deviceId = JSON.parse(await readBody(req))?.deviceId
+				} catch {}
+				if (typeof deviceId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(deviceId)) return send(400, 'Bad request', 'text/plain')
+				bridge.claimDevice(deviceId, person)
+				return send(204, '', 'text/plain')
+			}
+
 			if (req.method === 'POST') {
 				const form = new URLSearchParams(await readBody(req))
 				if (url.pathname === '/linear/connect-key') {

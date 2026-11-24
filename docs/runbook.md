@@ -72,7 +72,7 @@ Board edits made after the backup are lost. Comments made after the backup are s
 
 ## Known limitations
 
-- tldraw office does not verify who wrote a comment: the browser sets the author (a device id), and the bridge matches devices to sign-ins by timing. A signed-in person who deliberately copies a colleague's device id can make a board comment appear as theirs, on the board and, if the colleague allowed posting as themselves, from the colleague's own Linear account.
+- tldraw office does not verify who wrote a comment: the browser sets the author (a device id). The page shown after signing in reports the browser's device id to the bridge and sets the browser's display name to the person's Linear username. The desktop app keeps its own preferences, so for it the bridge matches the device to a sign-in by timing (when exactly one signed-in person connects to the board just before the device appears). A signed-in person who deliberately copies a colleague's device id can make a board comment appear as theirs, on the board and, if the colleague allowed posting as themselves, from the colleague's own Linear account.
 - Removing a board's link from an issue does not unlink the board. Paste the link into another issue, or put an issue identifier in the board name.
 - A board copied with its record ids intact (for example exported and imported again) is treated as the original.
 - After a restore, a link in an issue description counts as pasted at restore time, so it can take precedence over a link pasted in a comment more recently.

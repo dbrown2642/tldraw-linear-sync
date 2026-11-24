@@ -24,11 +24,54 @@ const page = (title, text, status) =>
 	)
 
 /**
- * @param {{ workspace?: string, apiUrl?: string, env?: NodeJS.ProcessEnv,
+ * tldraw office keeps each browser's id and display name in localStorage (`tldraw:userPreferences`,
+ * `editor.id` and `editor.name`); a missing name defaults to empty, which others see as anonymous.
+ * After sign-in, this page sets the name to the person's Linear username, then (with `deviceReportPath`)
+ * tells the bridge which browser id belongs to them, and continues to `target`.
+ * @param {Response} signedIn the server's sign-in response (sets the session cookie, redirects)
+ * @param {string} name
+ * @param {string | null} deviceReportPath
+ */
+export function afterSignIn(signedIn, name, deviceReportPath) {
+	const target = signedIn.headers.get('location')
+	if (!target || signedIn.status < 300 || signedIn.status >= 400) return signedIn
+	const js = (v) => JSON.stringify(v).replace(/</g, '\\u003c')
+	const headers = new Headers({ 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+	for (const c of signedIn.headers.getSetCookie()) headers.append('set-cookie', c)
+	const html = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Signing in</title>
+<style>:root{color-scheme:light dark}body{font:15px/1.5 system-ui,sans-serif;max-width:480px;margin:15vh auto;padding:0 16px}</style>
+<p><a href="${target.replace(/"/g, '&quot;')}">Continue</a></p>
+<script>
+(async () => {
+	try {
+		const key = 'tldraw:userPreferences'
+		let prefs = null
+		try { prefs = JSON.parse(localStorage.getItem(key) ?? 'null') } catch {}
+		if (!prefs || typeof prefs !== 'object') prefs = {}
+		const editor = prefs.editor && typeof prefs.editor === 'object' ? prefs.editor : {}
+		if (typeof editor.id !== 'string' || !editor.id) {
+			const a = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-'
+			editor.id = Array.from(crypto.getRandomValues(new Uint8Array(21)), (b) => a[b & 63]).join('')
+		}
+		editor.name = ${js(name)}
+		prefs.editor = editor
+		localStorage.setItem(key, JSON.stringify(prefs))
+		const report = ${js(deviceReportPath)}
+		if (report) await fetch(report, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ deviceId: editor.id }), signal: AbortSignal.timeout(3000) })
+	} catch {}
+	location.replace(${js(target)})
+})()
+</script></html>`
+	return new Response(html, { status: 200, headers })
+}
+
+/**
+ * @param {{ workspace?: string, apiUrl?: string, env?: NodeJS.ProcessEnv, deviceReportPath?: string | null,
  *   onTokens?: (person: { email: string, name: string }, tokens: import('./linear-oauth.mjs').Tokens) => Promise<void> }} options
  *   workspace: the Linear workspace URL key (linear.app/<key>) whose members may sign in.
+ *   deviceReportPath: where the page after sign-in POSTs the browser's tldraw id (see afterSignIn).
  */
-export function linearSignIn({ workspace = process.env.LINEAR_WORKSPACE, apiUrl = process.env.LINEAR_API_URL ?? 'https://api.linear.app/graphql', env = process.env, onTokens } = {}) {
+export function linearSignIn({ workspace = process.env.LINEAR_WORKSPACE, apiUrl = process.env.LINEAR_API_URL ?? 'https://api.linear.app/graphql', env = process.env, onTokens, deviceReportPath = null } = {}) {
 	const config = oauthConfig(env)
 	if (!config) throw new Error('Sign in with Linear needs LINEAR_CLIENT_ID and LINEAR_CLIENT_SECRET.')
 	if (!workspace) throw new Error('Sign in with Linear needs LINEAR_WORKSPACE (the workspace URL key, as in linear.app/<key>).')
@@ -39,7 +82,7 @@ export function linearSignIn({ workspace = process.env.LINEAR_WORKSPACE, apiUrl 
 		const res = await fetch(apiUrl, {
 			method: 'POST',
 			headers: { 'content-type': 'application/json', authorization: `Bearer ${accessToken}` },
-			body: JSON.stringify({ operationName: 'SignInViewer', query: 'query SignInViewer { viewer { name email active guest } organization { urlKey } }' }),
+			body: JSON.stringify({ operationName: 'SignInViewer', query: 'query SignInViewer { viewer { name displayName email active guest } organization { urlKey } }' }),
 			signal: AbortSignal.timeout(20_000),
 		})
 		const json = await res.json().catch(() => ({}))
@@ -84,12 +127,14 @@ export function linearSignIn({ workspace = process.env.LINEAR_WORKSPACE, apiUrl 
 				if (!person.active) return page('Not allowed', 'This Linear account is deactivated.', 403)
 				if (person.guest) return page('Not allowed', 'Linear guest accounts cannot sign in.', 403)
 				if (!person.email) return page('Not allowed', 'This Linear account has no email address.', 403)
+				// People appear under their Linear username (as on their Linear comments), not their full name.
+				const name = person.displayName || person.name
 				// Linear grants all or nothing; an answer without a scope list means what was asked.
 				if (onTokens && (!tokens.scope || tokens.scope.split(/[ ,]/).includes('comments:create'))) {
 					// Sign-in doesn't depend on this: without the tokens, the person's comments are posted by the app.
-					await onTokens({ email: person.email.toLowerCase(), name: person.name }, tokens).catch((e) => console.error('[linear sign-in] passing tokens to the bridge failed:', e.message))
+					await onTokens({ email: person.email.toLowerCase(), name }, tokens).catch((e) => console.error('[linear sign-in] passing tokens to the bridge failed:', e.message))
 				}
-				return signIn({ provider: 'linear', userId: person.email.toLowerCase(), name: person.name }, started.returnTo)
+				return afterSignIn(signIn({ provider: 'linear', userId: person.email.toLowerCase(), name }, started.returnTo), name, deviceReportPath)
 			}
 			return null
 		},

@@ -6,7 +6,7 @@ import { describe, it } from 'node:test'
 import { buildSchema, parse, validate } from 'graphql'
 import { Linear } from '../src/linear.mjs'
 import { PendingAuth } from '../src/linear-oauth.mjs'
-import { linearSignIn, safeReturnTo } from '../src/linear-signin.mjs'
+import { afterSignIn, linearSignIn, safeReturnTo } from '../src/linear-signin.mjs'
 import { verifyWebhook } from '../src/web.mjs'
 
 const sign = (secret, body) => createHmac('sha256', secret).update(body).digest('hex')
@@ -126,6 +126,39 @@ describe('sign in with Linear', () => {
 	it('signs in a member of the workspace by lower-cased email, and returns them where they were', async () => {
 		const { signedIn } = await flow('acme')
 		assert.deepEqual(signedIn, { person: { provider: 'linear', userId: 'alice@x.test', name: 'Alice' }, returnTo: '/f/b1' })
+	})
+	it('names people by their Linear username when they have one', async () => {
+		globalThis.fetch = async (url) =>
+			String(url).endsWith('/token')
+				? new Response(JSON.stringify({ access_token: 't', expires_in: 60 }))
+				: new Response(JSON.stringify({ data: { viewer: { name: 'Alice Long', displayName: 'alice', email: 'a@x.test', active: true }, organization: { urlKey: 'acme' } } }))
+		const signin = linearSignIn({ workspace: 'acme', apiUrl: 'http://x/graphql', env, deviceReportPath: '/linear/device' })
+		const start = await signin.middleware({ request: new Request('http://office/login?returnTo=/f/b1'), origin: 'http://office', signIn: () => null })
+		const state = new URL(start.headers.get('location')).searchParams.get('state')
+		let named = null
+		const res = await signin.middleware({
+			request: new Request(`http://office/login/callback?code=c&state=${state}`, { headers: { cookie: `linear_signin_state=${state}` } }),
+			origin: 'http://office',
+			signIn: (person) => ((named = person.name), new Response(null, { status: 302, headers: { location: 'http://office/f/b1', 'set-cookie': 'tldraw_session=s; Path=/; HttpOnly' } })),
+		})
+		assert.equal(named, 'alice')
+		// The page after sign-in keeps the session cookie, names the browser, reports it, and continues.
+		assert.equal(res.status, 200)
+		assert.equal(res.headers.get('set-cookie'), 'tldraw_session=s; Path=/; HttpOnly')
+		const html = await res.text()
+		assert.match(html, /editor\.name = "alice"/)
+		assert.match(html, /const report = "\/linear\/device"/)
+		assert.match(html, /location\.replace\("http:\/\/office\/f\/b1"\)/)
+	})
+	it('escapes the name in the page after sign-in', async () => {
+		const res = afterSignIn(new Response(null, { status: 302, headers: { location: '/' } }), '</script><b>', null)
+		const html = await res.text()
+		assert.ok(!html.includes('</script><b>'))
+		assert.match(html, /const report = null/)
+	})
+	it('passes on a sign-in response that isn’t a redirect', () => {
+		const r = new Response('no', { status: 403 })
+		assert.equal(afterSignIn(r, 'x', null), r)
 	})
 	it('refuses members of other workspaces', async () => {
 		const { res, signedIn } = await flow('other')
