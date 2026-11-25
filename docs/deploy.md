@@ -29,7 +29,7 @@ Comments brings replies made in Linear to the board within seconds, and Emoji re
 
 Record the **client ID**, **client secret**, and **webhook signing secret**.
 
-The first callback URL is for signing in to tldraw office. The second is for connecting the bridge. The bridge requests the scopes `read`, `comments:create` and `issues:create`. Sign-in requests `read` and `comments:create`: each person's comments are then posted by their own Linear account. The bridge stores each person's Linear tokens in its database (`/var/lib/tldraw-linear-bridge`, readable only by the bridge's user); tldraw office does not keep them.
+The first callback URL is for signing in to tldraw office. The second is for connecting the bridge. The bridge requests the scopes `read`, `comments:create` and `issues:create`. Sign-in requests `read` and `write`: each person's comments and reactions are then posted by their own Linear account. Linear has no narrower scope for reactions; `write` lets the token change anything the person can change in Linear. The bridge stores each person's Linear tokens in its database (`/var/lib/tldraw-linear-bridge`, readable only by the bridge's user); tldraw office does not keep them.
 
 ## 4. Install
 
@@ -55,7 +55,7 @@ The script installs Node.js 22 and Caddy, the pinned tldraw office build, the br
 1. Open `https://office.example.com/linear`, and sign in with Linear.
 2. Click **Connect Linear**, and approve the app.
 
-The status shows "Healthy" within a minute.
+Health shows "OK" within a minute.
 
 ## 6. Alerts
 

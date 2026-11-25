@@ -53,4 +53,14 @@ await mockReact({ id: bobThumb.id }, true)
 check(await until(() => sc.byType('comment-reaction').length === 1, 10000), 'a reaction removed in Linear is removed from the board')
 await sleep(2000)
 for (const [n, p] of [['alice', alice], ['bob', bob]]) { await p.mouse.click(213, 185); await sleep(1200); await p.screenshot({ path: `captures/shots/names-${n}.png` }); const names = await p.locator('text=/^(alice|bob|You|Anonymous)$/').allTextContents(); check(names.filter((x) => x === 'alice').length >= 2 && !names.includes('Anonymous') && !names.includes('You'), `${n} sees both comments as “alice” (${names.join(', ')})`) }
+// A reaction made on the board goes to Linear as the person (their sign-in includes `write`), and goes when removed.
+const boardTada = { id: `comment-reaction:${encodeURIComponent(sc.byType('comment').find((c) => JSON.stringify(c.body).includes('alice on canvas')).id)}:${encodeURIComponent(bd)}:${encodeURIComponent('🎉')}`, typeName: 'comment-reaction', commentId: sc.byType('comment').find((c) => JSON.stringify(c.body).includes('alice on canvas')).id, threadId: tid, pageId, userId: bd, emoji: '🎉', createdAt: Date.now(), meta: {} }
+await sc.put([boardTada])
+const linearReactions = async () => (await (await fetch(`${MOCK}/_mock/comments`)).json()).reactions.filter((r) => r.commentId === root.id)
+const tada = await until(async () => (await linearReactions()).find((r) => r.emoji === 'tada'), 10000)
+check(tada?.user.email === 'bob@example.test', 'a board reaction is added in Linear by the person who reacted')
+await sc.remove([boardTada.id])
+check(await until(async () => !(await linearReactions()).some((r) => r.emoji === 'tada'), 10000), 'a reaction removed on the board is removed in Linear')
+check(sc.byType('comment-reaction').length === 1, 'nothing was copied back to the board')
+for (const [n, p] of [['admin', alice], ['member', bob]]) { await p.goto(`${ORIGIN}/linear`); await p.screenshot({ path: `captures/shots/linear-page-${n}.png`, fullPage: true }) }
 sc.close(); await browser.close()

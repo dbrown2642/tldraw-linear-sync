@@ -1,5 +1,6 @@
 // Sign in to tldraw office with Linear (OAuth, actor=user). Only members of one Linear workspace
-// are admitted. With `onTokens`, sign-in also asks permission to post comments as the person, and
+// are admitted. With `onTokens`, sign-in also asks permission to act as the person (post their comments, add
+// and remove their reactions), and
 // hands their tokens to `onTokens` (the bridge keeps them; this process doesn't). People are identified as provider "linear" + their email, so
 // switching to another sign-in method later makes everyone a new person in tldraw office.
 //
@@ -76,7 +77,8 @@ export function linearSignIn({ workspace = process.env.LINEAR_WORKSPACE, apiUrl 
 	if (!config) throw new Error('Sign in with Linear needs LINEAR_CLIENT_ID and LINEAR_CLIENT_SECRET.')
 	if (!workspace) throw new Error('Sign in with Linear needs LINEAR_WORKSPACE (the workspace URL key, as in linear.app/<key>).')
 	const pending = new PendingAuth()
-	const scope = onTokens ? 'read,comments:create' : 'read'
+	// `write`: to add and remove the person's reactions (Linear has no narrower scope for that).
+	const scope = onTokens ? 'read,write' : 'read'
 
 	async function whoIs(accessToken) {
 		const res = await fetch(apiUrl, {
@@ -130,7 +132,8 @@ export function linearSignIn({ workspace = process.env.LINEAR_WORKSPACE, apiUrl 
 				// People appear under their Linear username (as on their Linear comments), not their full name.
 				const name = person.displayName || person.name
 				// Linear grants all or nothing; an answer without a scope list means what was asked.
-				if (onTokens && (!tokens.scope || tokens.scope.split(/[ ,]/).includes('comments:create'))) {
+				if (!tokens.scope) tokens.scope = scope
+				if (onTokens && tokens.scope.split(/[ ,]/).some((s) => s === 'write' || s === 'comments:create')) {
 					// Sign-in doesn't depend on this: without the tokens, the person's comments are posted by the app.
 					await onTokens({ email: person.email.toLowerCase(), name }, tokens).catch((e) => console.error('[linear sign-in] passing tokens to the bridge failed:', e.message))
 				}

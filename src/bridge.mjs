@@ -4,8 +4,8 @@
 // chosen up front, so a crash or restart retries rather than losing or duplicating it.
 // Jobs run on timers and never throw: failures are recorded and surface through health().
 import { boardLink } from './deep-link.mjs'
-import { boardCommentIdFor, boardThreadIdFor, linearIdFor } from './ids.mjs'
-import { emojiForLinear } from './emoji.mjs'
+import { boardCommentIdFor, boardThreadIdFor, linearIdFor, stableUuid } from './ids.mjs'
+import { emojiForLinear, linearNameFor } from './emoji.mjs'
 import { Linear, LinearError, OWN_CARD_SUBTITLES } from './linear.mjs'
 import { refreshTokens } from './linear-oauth.mjs'
 import { emailOf, isSignInId } from './office.mjs'
@@ -21,6 +21,7 @@ const EVERY = { boards: 5_000, linear: 20_000, links: 60_000, drain: 2_000, user
 const REACTIONS_LOOKBACK_MS = 30 * 24 * 3600_000
 const REACTIONS_EVERY_MS = 2 * 60_000
 const REACTIONS_WITH_WEBHOOK_MS = 15 * 60_000
+const REACTIONS_DEBOUNCE_MS = 500
 const MIN_MS_BETWEEN_POSTS = 1_000
 const POLL_WITH_WEBHOOK_MS = 2 * 60_000 // with the webhook, polling is only a safety net
 const GIVE_UP_AFTER_MS = 24 * 3600_000 // then a person decides (settings page → Retry)
@@ -36,7 +37,7 @@ const JOB_LABEL = {
 	users: 'Loading Linear people',
 	boards: 'Reaching tldraw office',
 	drain: 'Sending comments',
-	reactions: 'Copying Linear reactions to boards',
+	reactions: 'Syncing reactions',
 }
 
 // Health thresholds.
@@ -194,15 +195,16 @@ export class Bridge {
 	}
 
 	/**
-	 * A person's Linear tokens from signing in (scope read + comments:create). Used only while
-	 * connected as the app; with an API key everything is posted as the key's owner.
+	 * A person's Linear tokens from signing in (scopes read and write; before reactions were synced,
+	 * read and comments:create). Used only while connected as the app; with an API key everything
+	 * is posted as the key's owner.
 	 */
 	savePersonTokens(email, name, tokens) {
 		email = email.toLowerCase()
-		const isNew = !this.store.personTokens(email)
+		const before = this.store.personTokens(email)
 		this.store.setPersonTokens(email, name, tokens)
 		this.personClients.delete(email)
-		if (isNew) this.store.log('info', `${name} allowed their board comments to be posted to Linear as them.`)
+		if (before?.scope !== tokens.scope) this.store.log('info', `${name} granted Linear scopes ${tokens.scope || '(unknown)'}.`)
 	}
 
 	/** A Linear client that posts as this person, or null. */
@@ -237,6 +239,15 @@ export class Bridge {
 		this.store.log('warn', `Linear refused the permission ${email} gave to post as them (${why}). Their comments are posted by the app until they sign in again.`)
 	}
 
+	/** A person asked for their stored Linear tokens to be deleted. */
+	forgetOwnTokens(email, name) {
+		email = email.toLowerCase()
+		if (!this.store.personTokens(email)) return
+		this.store.deletePersonTokens(email)
+		this.personClients.delete(email)
+		this.store.log('info', `${name} deleted their stored Linear tokens.`)
+	}
+
 	/** Connect with a personal API key. Throws a readable error if Linear refuses it. */
 	async connectLinear(apiKey, person) {
 		await this.connect(apiKey.trim(), person, () => {
@@ -258,7 +269,7 @@ export class Bridge {
 		const viewer = await linear.viewer()
 		const teams = await linear.teams()
 		save()
-		this.store.setJson('linear_account', { kind: linear.isApp ? 'app' : 'key', viewer, teams, connectedBy: person })
+		this.store.setJson('linear_account', { kind: linear.isApp ? 'app' : 'key', viewer, teams, connectedBy: person, connectedAt: this.now() })
 		// Linear comments made before connecting stay in Linear.
 		if (!this.store.get('linear_cursor')) this.store.set('linear_cursor', new Date(this.now()).toISOString())
 		this.linear = linear
@@ -426,9 +437,16 @@ export class Bridge {
 		}
 	}
 
-	onBoardRecords(boardId, client, { put = [] }, source) {
+	onBoardRecords(boardId, client, { put = [], removed = [] }, source) {
 		if (source === 'self' || this.clients.get(boardId) !== client) return
 		for (const r of put) if (r.typeName === 'instance_presence') this.noticePresence(boardId, client, r, source)
+		if (source !== 'connect') {
+			const reacted = [
+				...put.filter((r) => r.typeName === 'comment-reaction').map((r) => r.commentId),
+				...removed.map(reactionCommentId).filter(Boolean),
+			]
+			if (reacted.length) this.reactionsChangedOnBoard(reacted)
+		}
 
 		const board = this.store.board(boardId)
 		const comments = put
@@ -716,6 +734,8 @@ export class Bridge {
 	 * since the payload has no author email; polling catches anything a delivery misses.
 	 */
 	async onWebhook(payload) {
+		// Kept across restarts for the status page; written at most once a minute.
+		if (this.now() - this.lastWebhookAt > 60_000) this.store.set('last_webhook', String(this.now()))
 		this.lastWebhookAt = this.now()
 		if (payload.type === 'OAuthApp' && payload.action === 'revoked') {
 			// Also sent when one person revokes their own authorization: check the app's access first.
@@ -732,7 +752,7 @@ export class Bridge {
 		if (!this.linear) return
 		if (payload.type === 'Reaction') {
 			const commentId = payload.data?.commentId
-			if (this.boardsReadyAt && commentId && this.store.commentByLinear(commentId)) await this.copyReactions([commentId])
+			if (this.boardsReadyAt && commentId && this.store.commentByLinear(commentId)) await this.syncReactions([commentId])
 			return
 		}
 		if (payload.type === 'Comment' && this.store.commentByLinear(payload.data?.id)) return // posted by the bridge
@@ -788,23 +808,46 @@ export class Bridge {
 		})
 	}
 
-	// ---------- reactions (Linear -> board) ----------
+	// ---------- reactions (both ways) ----------
 
 	async pollReactions() {
 		if (!this.linear || !this.boardsReadyAt) return SKIPPED
 		if (this.now() - (this.lastReactionsAt ?? 0) < (this.webhookSecret ? REACTIONS_WITH_WEBHOOK_MS : REACTIONS_EVERY_MS)) return SKIPPED
 		this.lastReactionsAt = this.now()
-		await this.copyReactions(this.store.commentsOnBoardsSince(this.now() - REACTIONS_LOOKBACK_MS).map((c) => c.linear_id))
+		await this.syncReactions(this.store.commentsOnBoardsSince(this.now() - REACTIONS_LOOKBACK_MS).map((c) => c.linear_id))
+	}
+
+	/** Reactions on these board comments changed: bring Linear in line soon (changes come in bursts). */
+	reactionsChangedOnBoard(tldrawCommentIds) {
+		for (const id of tldrawCommentIds) {
+			const row = this.store.comment(id)
+			if (row?.status === 'done') (this.reactionsDue ??= new Set()).add(row.linear_id)
+		}
+		if (!this.reactionsDue?.size || this.reactionsTimer) return
+		this.reactionsTimer = setTimeout(() => {
+			this.reactionsTimer = null
+			const ids = [...this.reactionsDue]
+			this.reactionsDue.clear()
+			this.guard('reactions', () => this.syncReactions(ids))
+		}, REACTIONS_DEBOUNCE_MS)
 	}
 
 	/**
-	 * Make the board's copies of Linear reactions on these (synced) comments match Linear: add new
-	 * ones, remove ones deleted in Linear. Reactions go one way: tldraw office reactions aren't sent
-	 * to Linear (adding a reaction as someone needs Linear's full `write` permission).
+	 * Make the reactions on these synced comments the same on the board and in Linear. Each pair
+	 * (board reaction, Linear reaction) is a row in store.reactions; a side that lost its half of a
+	 * pair had the reaction removed there, so the other half is removed too. Reactions are added and
+	 * removed in Linear as the person who reacted, which needs their sign-in to include `write`;
+	 * without it, their board reactions stay on the board. Runs one at a time.
 	 */
-	async copyReactions(linearCommentIds) {
+	syncReactions(linearCommentIds) {
+		const run = (this.reactionsRunning ?? Promise.resolve()).then(() => this.syncReactionsNow(linearCommentIds))
+		this.reactionsRunning = run.catch(() => {})
+		return run
+	}
+
+	async syncReactionsNow(linearCommentIds) {
 		const rows = linearCommentIds.map((id) => this.store.commentByLinear(id)).filter((r) => r?.status === 'done')
-		if (!rows.length) return
+		if (!rows.length || !this.linear) return
 		const inLinear = await this.linear.reactionsOn(rows.map((r) => r.linear_id))
 		const { people, users } = await this.office.directory()
 		const provider = this.self.id.split(':')[0]
@@ -813,12 +856,33 @@ export class Bridge {
 			const client = this.clients.get(row.board_id)
 			const comment = client?.records.get(row.tldraw_id)
 			if (!reactions || !client?.isOpen || !comment || comment.isDeleted) continue
-			const copied = this.store.reactionsOn(row.linear_id)
-			const known = new Set(copied.map((r) => r.linear_id))
+			const pairs = this.store.reactionsOn(row.linear_id)
+			const onBoard = new Map(client.byType('comment-reaction').filter((r) => r.commentId === row.tldraw_id).map((r) => [r.id, r]))
+			const inLinearById = new Map(reactions.map((r) => [r.id, r]))
+			const paired = new Set(pairs.map((p) => p.linear_id))
+			const pairedOnBoard = new Set(pairs.map((p) => p.tldraw_id))
+			const newPairs = []
+			const gonePairs = []
+
+			// Removed on one side: remove on the other.
+			const removeFromBoard = []
+			for (const p of pairs) {
+				const linearHalf = inLinearById.get(p.linear_id)
+				if (!linearHalf) {
+					if (onBoard.has(p.tldraw_id)) removeFromBoard.push(p.tldraw_id)
+					gonePairs.push(p.linear_id)
+				} else if (!onBoard.has(p.tldraw_id)) {
+					const email = linearHalf.user?.email
+					const as = this.reactingAs(email)
+					// Can't remove it as them: keep the pair, so it isn't copied back.
+					if (as && (await this.reactAs(as, email, () => as.deleteReaction(p.linear_id)))) gonePairs.push(p.linear_id)
+				}
+			}
+
+			// New in Linear: add to the board.
 			const add = []
-			const added = []
 			for (const r of reactions) {
-				if (known.has(r.id)) continue
+				if (paired.has(r.id)) continue
 				const emoji = emojiForLinear(r.emoji)
 				const email = r.user?.email?.toLowerCase()
 				if (!emoji || !email) continue
@@ -826,27 +890,65 @@ export class Bridge {
 				// As with comments: their named browser, so the reaction is theirs on the board.
 				const userId = (person && this.namedDeviceOf(person.id, users)) ?? person?.id ?? `${provider}:${email}`
 				const id = reactionRecordId(row.tldraw_id, userId, emoji)
-				added.push({ linear_id: r.id, comment_linear_id: row.linear_id, board_id: row.board_id, tldraw_id: id })
-				if (client.records.has(id)) continue // they already reacted the same way on the board
+				newPairs.push({ linear_id: r.id, comment_linear_id: row.linear_id, board_id: row.board_id, tldraw_id: id })
+				pairedOnBoard.add(id)
+				if (onBoard.has(id)) continue // they already reacted the same way on the board
 				add.push({
 					id, typeName: 'comment-reaction', commentId: row.tldraw_id, threadId: comment.threadId, pageId: comment.pageId,
 					userId, emoji, createdAt: Date.parse(r.createdAt) || this.now(), meta: { linear: { reactionId: r.id } },
 				})
 			}
-			const live = new Set(reactions.map((r) => r.id))
-			const gone = copied.filter((r) => !live.has(r.linear_id))
-			// Remove only the board's copy, not a reaction someone made on the board themselves.
-			const remove = gone.map((r) => r.tldraw_id).filter((id) => client.records.get(id)?.meta?.linear?.reactionId)
 			if (add.length) {
 				const result = await client.put(add)
 				if (result.action === 'discard') throw new Error('the board refused a reaction')
 			}
-			if (remove.length) await client.remove(remove)
+			if (removeFromBoard.length) await client.remove(removeFromBoard)
+
+			// New on the board: add to Linear as the person who reacted.
+			for (const b of onBoard.values()) {
+				if (pairedOnBoard.has(b.id) || b.meta?.linear) continue
+				const author = await this.authorOf(b.userId)
+				const as = author.viaDevice ? this.reactingAs(author.email) : null
+				if (!as) continue
+				const id = stableUuid(`board-reaction:${b.id}`)
+				const name = linearNameFor(b.emoji)
+				// Already there: added by an earlier attempt, or they reacted the same way in Linear.
+				const same = inLinearById.get(id) ?? reactions.find((r) => r.user?.email?.toLowerCase() === author.email && emojiForLinear(r.emoji) === b.emoji && !paired.has(r.id))
+				if (!same && !(await this.reactAs(as, author.email, () => as.createReaction({ id, commentId: row.linear_id, emoji: name })))) continue
+				newPairs.push({ linear_id: same?.id ?? id, comment_linear_id: row.linear_id, board_id: row.board_id, tldraw_id: b.id })
+			}
+
 			this.store.tx(() => {
-				for (const r of added) this.store.addReaction(r)
-				for (const r of gone) this.store.deleteReaction(r.linear_id)
+				for (const p of newPairs) this.store.addReaction(p)
+				for (const id of gonePairs) this.store.deleteReaction(id)
 			})
 		}
+	}
+
+	/**
+	 * Add or remove a reaction as a person. False if Linear refused it: a refused token is
+	 * forgotten (they sign in again); any other refusal is logged once and tried again later.
+	 */
+	async reactAs(client, email, fn) {
+		try {
+			await fn()
+			return true
+		} catch (e) {
+			if (e?.code === 'network' || e?.code === 'RATELIMITED' || (e?.status ?? 0) >= 500) throw e
+			if (e?.isAuth) this.forgetPersonTokens(email, client, e.message)
+			else if (!(this.reactionRefusals ??= new Set()).has(e.message)) {
+				this.reactionRefusals.add(e.message)
+				this.store.log('warn', `Linear refused a reaction by ${email}: ${e.message}`)
+			}
+			return false
+		}
+	}
+
+	/** A Linear client that can add and remove this person's reactions, or null. */
+	reactingAs(email) {
+		if (!email) return null
+		const tokens = this.store.personTokens(email.toLowerCase())
+		return tokens && hasScope(tokens, 'write') ? this.personLinear(email) : null
 	}
 
 	/** Called by polling and by the webhook. Safe to call twice. Returns true if it took the comment. */
@@ -1021,7 +1123,11 @@ export class Bridge {
 			failed: this.store.failed().map((r) => ({ ...r, preview: this.preview(r) })),
 			events: this.store.events(),
 			topLevelToBoard: this.topLevelToBoard,
-			peopleWithTokens: this.store.peopleWithTokens(),
+			grants: this.store.personGrants(),
+			appScope: this.store.getJson('linear_oauth')?.scope || null,
+			webhook: Boolean(this.webhookSecret),
+			lastWebhook: this.lastWebhookAt || Number(this.store.get('last_webhook')) || null,
+			reactions: this.store.reactionCount(),
 			health: this.health(),
 		}
 	}
@@ -1044,6 +1150,19 @@ export function ago(t, now = Date.now()) {
 	if (s < 5400) return `${Math.round(s / 60)} min`
 	if (s < 129600) return `${Math.round(s / 3600)} h`
 	return `${Math.round(s / 86400)} days`
+}
+
+/** Whether Linear tokens include a scope (`write` includes `comments:create`). */
+export const hasScope = (tokens, scope) => (tokens?.scope ?? '').split(/[ ,]/).some((s) => s === scope || s === 'write' || s === 'admin')
+
+/** The comment a tldraw office reaction id belongs to, or null if it isn't a reaction id. */
+export function reactionCommentId(recordId) {
+	const m = /^comment-reaction:([^:]+):/.exec(recordId)
+	try {
+		return m ? decodeURIComponent(m[1]) : null
+	} catch {
+		return null
+	}
 }
 
 /** tldraw office's id for a reaction: one per comment, person and emoji. */

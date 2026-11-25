@@ -157,6 +157,12 @@ export function openStore(path) {
 				ON CONFLICT (email) DO UPDATE SET name = coalesce(excluded.name, name), tokens = excluded.tokens, updated_at = excluded.updated_at`).run(email, name, JSON.stringify(tokens), Date.now()),
 		deletePersonTokens: (email) => q('DELETE FROM person_tokens WHERE email = ?').run(email),
 		peopleWithTokens: () => /** @type {string[]} */ (q('SELECT email FROM person_tokens').all().map((r) => r.email)),
+		/** Who has given the bridge their Linear tokens, with the scopes granted (never the tokens). */
+		personGrants: () =>
+			/** @type {{ email: string, name: string | null, scope: string, updated_at: number }[]} */ (
+				any(q('SELECT email, name, tokens, updated_at FROM person_tokens ORDER BY email').all()).map((r) => ({ email: r.email, name: r.name, scope: JSON.parse(r.tokens).scope ?? '', updated_at: r.updated_at }))
+			),
+		reactionCount: () => Number(any(q('SELECT count(*) n FROM reactions').get()).n),
 
 		/** Record a place a board's link appears. Returns true if it's new. */
 		addBoardLink: (l) =>

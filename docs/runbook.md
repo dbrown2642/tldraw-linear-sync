@@ -12,7 +12,7 @@ Operating tldraw office and the Linear bridge. Installation: [deploy.md](deploy.
   - a linked board has been disconnected for 2 minutes;
   - a comment has waited more than 10 minutes;
   - a comment moved to Failed in the last 24 hours.
-- **`/linear` status page.** "Status" shows "Healthy", or the problems in detail. It also shows the time of the last delivery in each direction.
+- **`/linear` status page.** "Health" shows "OK", or the problems in detail. It also shows the time of the last delivery in each direction.
 - **GitHub checks.**
   - On every push, and daily, CI runs the tests, validates the Linear queries against Linear's current schema, and reports a newer tldraw office release.
   - GitHub emails the repository owner when a run fails.
@@ -33,14 +33,14 @@ Comments that cannot be delivered wait in the bridge's outbox and are retried, w
 | "Not connected to board …" | If tldraw office was just upgraded, roll back (see [Upgrading tldraw office](#upgrading-tldraw-office)). Otherwise restart the bridge. |
 | "The oldest waiting comment has waited …" | The **Waiting** table lists each comment and its last error. Click **Retry now**. If the error persists, send it to the maintainer. |
 | "… moved to Failed" | The **Failed** table lists the errors. Resolve the cause (e.g. a deleted issue, revoked access), then click **Retry failed and waiting comments**. |
-| Someone's comments appear as "<name> (via tldraw office)" instead of from their own account | On `/linear`, **Your comments in Linear** shows which applies to them. They sign out and sign in again, and approve commenting. The Activity log notes when Linear refused someone's permission. |
-| Healthy, but a comment did not sync | Check **Linked boards**. Only linked boards sync, and resolved threads are not copied when a board is first linked. If the board is linked, report the board link and the time of the comment. |
+| Someone's comments appear as "<name> (via tldraw office)", or their board reactions don't reach Linear | **People** on `/linear` lists each person's granted scopes; comments need `write` or `comments:create`, reactions `write`. They sign out and sign in again, and approve. The Activity log notes when Linear refused someone's permission. |
+| Health OK, but a comment did not sync | Check **Linked boards**. Only linked boards sync, and resolved threads are not copied when a board is first linked. If the board is linked, report the board link and the time of the comment. |
 
 ## Shipping a fix
 
 1. The fix lands in the repository with a test that reproduces the problem, and CI passes.
 2. Copy the committed code to the server (`git archive`, as in [deploy.md](deploy.md#4-install)), then run `sudo deploy/setup.sh` from it. Saved settings are reused.
-3. Check that `/linear` shows "Healthy".
+3. Check that `/linear` shows Health "OK".
 
 To roll back, run `setup.sh` from the previous version.
 

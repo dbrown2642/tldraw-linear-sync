@@ -45,6 +45,24 @@ const handlers = {
 	CommentReactions: ({ ids }) => ({
 		comments: { nodes: comments.filter((c) => ids.includes(c.id)).map((c) => ({ id: c.id, reactions: reactions.filter((r) => r.commentId === c.id).map(({ commentId, ...r }) => r) })), pageInfo: empty },
 	}),
+	ReactionCreate: ({ input }, who) => {
+		// Like Linear: reacting needs the full `write` scope, even for people.
+		if (who === appUser || !who.scope?.split(',').includes('write')) throw Object.assign(new Error('Invalid scope: `write` required'), { code: 'FORBIDDEN' })
+		if (!comments.some((c) => c.id === input.commentId)) throw new Error('Entity not found: Comment')
+		if (reactions.some((r) => r.id === input.id)) throw new Error('Reaction with this id already exists')
+		const r = { id: input.id ?? randomUUID(), commentId: input.commentId, emoji: input.emoji, createdAt: new Date().toISOString(), user: { id: who.id, email: who.email } }
+		reactions.push(r)
+		deliver('Reaction', 'create', { id: r.id, emoji: r.emoji, commentId: r.commentId, userId: who.id })
+		return { reactionCreate: { success: true } }
+	},
+	ReactionDelete: ({ id }, who) => {
+		const i = reactions.findIndex((r) => r.id === id)
+		if (i < 0) throw new Error('Entity not found: Reaction')
+		if (reactions[i].user.email !== who.email || !who.scope?.split(',').includes('write')) throw Object.assign(new Error('Forbidden'), { code: 'FORBIDDEN' })
+		const [r] = reactions.splice(i, 1)
+		deliver('Reaction', 'remove', { id: r.id, emoji: r.emoji, commentId: r.commentId, userId: who.id })
+		return { reactionDelete: { success: true } }
+	},
 	CommentById: ({ id }) => ({ comments: { nodes: comments.filter((c) => c.id === id) } }),
 	Comments: ({ ids, since }) => ({
 		comments: { nodes: comments.filter((c) => ids.includes(c.issue.id) && c.createdAt > since).sort((a, b) => a.createdAt.localeCompare(b.createdAt)), pageInfo: empty },
@@ -64,7 +82,7 @@ const handlers = {
 		if (comments.some((c) => c.id === input.id)) throw new Error('Comment with this id already exists')
 		if (input.parentId && !comments.some((c) => c.id === input.parentId)) throw new Error('Parent comment not found')
 		if (input.createAsUser && who !== appUser) throw new Error('createAsUser requires an app actor')
-		if (who.scope && !who.scope.includes('comments:create') && who !== appUser) throw Object.assign(new Error('Insufficient scope'), { code: 'FORBIDDEN' })
+		if (who.scope && !/comments:create|write/.test(who.scope) && who !== appUser) throw Object.assign(new Error('Insufficient scope'), { code: 'FORBIDDEN' })
 		const c = add({ id: input.id, issueId: input.issueId, body: input.body, parentId: input.parentId, user: who, createAsUser: input.createAsUser, displayIconUrl: input.displayIconUrl, subscribed: !input.doNotSubscribeToIssue })
 		return { commentCreate: { success: true, comment: { id: c.id, url: `https://linear.app/acme/comment/${c.id}` } } }
 	},
@@ -121,7 +139,7 @@ const server = createServer((req, res) => {
 			res.writeHead(status, { 'content-type': 'application/json' })
 			res.end(JSON.stringify(body))
 		}
-		if (url.pathname === '/_mock/comments') return json(200, { comments, calls, attachments })
+		if (url.pathname === '/_mock/comments') return json(200, { comments, calls, attachments, reactions })
 		// Test control: { commentId, userEmail, emoji } adds a reaction; { id } with ?remove removes one.
 		if (url.pathname === '/_mock/reaction') {
 			const b = JSON.parse(s || '{}')

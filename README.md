@@ -17,14 +17,14 @@ Copies comment threads between tldraw office boards and Linear issues, in both d
   - When a board is linked, its unresolved threads are copied without sending mention notifications.
 - **Linear to board.**
   - Replies to a synced thread are added to the board thread.
-  - Emoji reactions on synced comments are added to the board comment, as the person who reacted, and removed when removed in Linear. Reactions with custom workspace emoji are not copied. A copied reaction removed on the board is not copied again.
   - Top-level comments on the issue stay in Linear, unless an admin turns on "Copy new top-level comments on a linked issue to the board" on `/linear`. Then each becomes a thread pinned above and to the left of the board's content.
+- **Reactions, both ways.** On synced comments, a reaction is added and removed on the other side as the person who reacted. Board to Linear needs the person's sign-in to include Linear's `write` scope; without it their board reactions stay on the board. Reactions with custom workspace emoji are not copied to the board.
 - **Authors.**
   - Connected as the Linear app, a comment is posted by its author's own Linear account if they allowed it when signing in with Linear; they are then subscribed to the issue. Otherwise the app posts it as "<Linear display name> (via <app>)" with their Linear picture. If Linear later refuses a person's permission (revoked or expired), their comments are posted by the app until they sign in again.
   - Connected with an API key, they are posted as the key's owner, with the author's name in bold.
-- **Not synced:** unlinked boards; resolved threads when a board is first linked; Linear comments made before the board was linked; edits, deletions, resolving, attachments; reactions made on the board (adding a reaction as someone requires Linear's full `write` permission, which sign-in does not request).
+- **Not synced:** unlinked boards; resolved threads when a board is first linked; Linear comments made before the board was linked; edits, deletions, resolving, attachments.
 
-`/linear` shows the connection, health, linked boards, settings, waiting and failed comments, and activity. `/linear/health` is for uptime monitoring. See [docs/runbook.md](docs/runbook.md).
+`/linear` shows the workspace connection, status, the signed-in person's Linear authorization, and the sync rules; to admins also linked boards, each person's granted scopes, waiting and failed comments, settings, and activity. `/linear/health` is for uptime monitoring. See [docs/runbook.md](docs/runbook.md).
 
 ## Running locally
 

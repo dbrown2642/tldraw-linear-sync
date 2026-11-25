@@ -207,7 +207,7 @@ describe('sign in with Linear', () => {
 		const state = new URL(start.headers.get('location')).searchParams.get('state')
 		let signedIn = false
 		await signin.middleware({ request: new Request(`http://office/login/callback?code=c&state=${state}`, { headers: { cookie: `linear_signin_state=${state}` } }), origin: 'http://office', signIn: () => ((signedIn = true), new Response()) })
-		assert.equal(asked, 'read,comments:create')
+		assert.equal(asked, 'read,write')
 		assert.equal(signedIn, true)
 		assert.deepEqual(got.map((g) => [g.person.email, g.tokens.accessToken, g.tokens.refreshToken]), [['alice@x.test', 't', 'r']])
 	})

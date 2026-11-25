@@ -230,6 +230,20 @@ export class Linear {
 		return d.commentCreate.comment
 	}
 
+	/** Add a reaction to a comment, as this credential's person (needs the `write` scope). */
+	async createReaction({ id, commentId, emoji }) {
+		await this.gql(
+			'ReactionCreate',
+			`mutation ReactionCreate($input: ReactionCreateInput!) { reactionCreate(input: $input) { success } }`,
+			{ input: { id, commentId, emoji } }
+		)
+	}
+
+	/** Remove a reaction (the credential's person must be the one who added it). */
+	async deleteReaction(id) {
+		await this.gql('ReactionDelete', `mutation ReactionDelete($id: String!) { reactionDelete(id: $id) { success } }`, { id })
+	}
+
 	/** One comment, with the fields the bridge uses; null if it doesn't exist. */
 	async comment(id) {
 		const d = await this.gql(

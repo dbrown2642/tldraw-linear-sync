@@ -48,7 +48,7 @@ const page = await (await browser.newContext({ viewport: { width: 1200, height: 
 // 1. Sign in with Linear.
 await page.goto(`${ORIGIN}/linear`)
 check(page.url().startsWith(`${MOCK}/oauth/authorize`), 'signing in sends people to Linear')
-check(new URL(page.url()).searchParams.get('scope') === 'read,comments:create', 'sign-in asks to read and to comment as the person, nothing more')
+check(new URL(page.url()).searchParams.get('scope') === 'read,write', 'sign-in asks to read and to act as the person (comments and reactions)')
 await page.click('text=Approve as Alice Test')
 await page.waitForURL(`${ORIGIN}/linear`)
 check(await page.isVisible('h1:has-text("Linear sync")'), 'after approving, Alice is signed in and back on /linear')

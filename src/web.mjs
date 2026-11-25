@@ -168,6 +168,11 @@ export function startWeb({ bridge, port, secret, oauth, webhookSecret }) {
 					}
 					return back('notice', 'Connected.')
 				}
+				if (url.pathname === '/linear/revoke') {
+					if (!person.id?.includes('@')) return back('error', 'No Linear tokens are stored for you.')
+					bridge.forgetOwnTokens(person.id.slice(person.id.indexOf(':') + 1), person.name)
+					return back('notice', 'Your Linear tokens were deleted.')
+				}
 				if (url.pathname === '/linear/disconnect') {
 					if (!mayChange) return back('error', notAllowed)
 					bridge.disconnectLinear(person)
@@ -213,69 +218,112 @@ const readBody = (req) =>
 	})
 
 const direction = (r) => (r.direction === 'to_linear' ? 'Board to Linear' : 'Linear to board')
+const utc = (ms) => (ms ? new Date(ms).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : '—')
+const scopes = (scope) => {
+	const list = String(scope ?? '').split(/[ ,]+/).filter(Boolean)
+	return list.length ? list.map((x) => `<code>${esc(x)}</code>`).join(' ') : '—'
+}
+const hasWrite = (scope) => String(scope ?? '').split(/[ ,]+/).some((x) => x === 'write' || x === 'admin')
 
 function page(st, person, { oauth, notice, error }) {
 	const a = st.account
 	const mayChange = canChange(person, a)
-	// Board names, comment text and the log can reveal invite-only boards: only the people who
-	// manage the connection see them.
+	// Board names, comment text, people and the log can reveal invite-only boards: only the people
+	// who manage the connection see them.
 	const manager = mayChange && Boolean(a)
 	const keys = (a?.teams ?? []).map((t) => t.key)
 	const linked = st.boards.filter((b) => b.issue_id)
 	const broken = st.boards.filter((b) => b.link_error)
 	const count = (status) => st.counts.filter((c) => c.status === status).reduce((n, c) => n + c.n, 0)
 	const h = st.health
-	const email = person.id?.includes('@') ? person.id.slice(person.id.indexOf(':') + 1) : null
-	const postsAsSelf = Boolean(email && st.peopleWithTokens.includes(email.toLowerCase()))
+	const email = person.id?.includes('@') ? person.id.slice(person.id.indexOf(':') + 1).toLowerCase() : null
+	const mine = email ? st.grants.find((g) => g.email === email) : null
+	const role = person.adminsExist ? (person.admin ? 'server admin' : 'member') : mayChange && a ? 'connected Linear' : 'member'
 
 	const connectSection = !mayChange
 		? `<p>Not connected. ${person.adminsExist ? 'A server admin' : 'Any signed-in user'} can connect it.</p>`
 		: oauth
 			? `<p>Not connected.</p>
 				<p><a class="button" href="/linear/connect">Connect Linear</a></p>
-				<p class="muted">Installs this server’s Linear app in your workspace (scopes: <code>read</code>, <code>comments:create</code>, <code>issues:create</code>). Comments copied to Linear appear as “<i>author</i> (via <i>app</i>)”.</p>`
+				<p class="muted">Installs this server’s Linear app in the workspace with scopes <code>read</code> <code>comments:create</code> <code>issues:create</code>.</p>`
 			: `<p>Not connected.</p>
 				<form method="post" action="/linear/connect-key">
 					<ol>
 						<li>In Linear, create a personal API key: <a href="https://linear.app/settings/account/security" target="_blank" rel="noopener">Settings → Security &amp; access</a> → Personal API keys → New API key.</li>
 						<li>Enter it here: <span class="row"><input name="apiKey" type="password" placeholder="lin_api_…" autocomplete="off" required aria-label="Linear API key"><button>Connect</button></span></li>
 					</ol>
-					<p class="muted">Comments copied to Linear are posted as the key’s owner, with the board author’s name in bold. The key is stored on this server.</p>
+					<p class="muted">Everything is posted to Linear as the key’s owner. The key is stored on this server.</p>
 				</form>`
 
-	const statusSection = !a
-		? `<section><h2>Connection</h2>${connectSection}</section>`
+	// What this person has granted. Their tokens are used only while connected as the app.
+	const youSection = !email
+		? ''
 		: `<section>
-			<h2>Connection</h2>
+			<h2>Your Linear authorization</h2>
 			<dl>
-				<dt>Workspace</dt><dd>${esc(a.viewer.organization.name)}</dd>
-				<dt>Connected as</dt><dd>${a.kind === 'app' ? 'Linear app' : `API key of ${esc(a.viewer.name)}`}</dd>
-				<dt>Connected by</dt><dd>${esc(a.connectedBy?.name ?? 'unknown')}</dd>
-				<dt>Status</dt><dd>${h.ok ? 'Healthy' : `<strong class="bad">Not healthy</strong><ul>${h.problems.map((p) => `<li>${esc(p.message)}</li>`).join('')}</ul>`}</dd>
-				<dt>Last board to Linear</dt><dd>${relative(h.lastToLinear)}</dd>
-				<dt>Last Linear to board</dt><dd>${relative(h.lastToBoard)}</dd>
-				<dt>Last Linear check</dt><dd>${relative(h.lastLinearCheck)}</dd>
-				${a.kind === 'app' && email ? `<dt>Your comments in Linear</dt><dd>${postsAsSelf ? 'Posted as you' : 'Posted by the app, labelled with your name. To post them as yourself, sign out and sign in again, and allow commenting.'}</dd>` : ''}
-				${manager ? `<dt>Comments</dt><dd>${count('done')} synced, ${count('pending')} waiting, ${count('failed')} failed</dd>` : ''}
+				<dt>Scopes</dt><dd>${mine ? scopes(mine.scope) : 'None stored'}</dd>
+				${mine ? `<dt>Granted</dt><dd>${utc(mine.updated_at)}</dd>` : ''}
+				<dt>Your board comments</dt><dd>${a?.kind !== 'app' ? 'Posted as the API key’s owner' : mine ? 'Posted from your Linear account' : 'Posted by the app as “<i>name</i> (via <i>app</i>)”'}</dd>
+				<dt>Your board reactions</dt><dd>${a?.kind === 'app' && mine && hasWrite(mine.scope) ? 'Added to Linear from your account' : 'Not sent to Linear'}</dd>
 			</dl>
-			${mayChange ? `<form method="post" action="/linear/disconnect" onsubmit="return confirm('Disconnect Linear? Nothing is synced until it is connected again.')"><button class="secondary">Disconnect</button></form>` : ''}
+			${mine && !hasWrite(mine.scope) && a?.kind === 'app' ? '<p class="muted">Sign out and sign in again to grant <code>write</code>, which Linear requires for reactions.</p>' : ''}
+			${!mine && a?.kind === 'app' ? '<p class="muted">Sign out and sign in again to grant access.</p>' : ''}
+			${mine ? `<form method="post" action="/linear/revoke" onsubmit="return confirm('Delete your stored Linear tokens? Your comments are then posted by the app, and your reactions are not sent.')"><button class="secondary">Delete my tokens</button></form>
+			<p class="muted">Stored on this server only. Revoking the app in Linear (Settings → Security &amp; access → Authorized applications) also ends it.</p>` : ''}
 		</section>`
 
-	const linkingSection = a
+	const connection = !a
+		? `<section><h2>Workspace connection</h2>${connectSection}</section>`
+		: `<section>
+			<h2>Workspace connection</h2>
+			<dl>
+				<dt>Workspace</dt><dd>${esc(a.viewer.organization.name)}</dd>
+				<dt>Credential</dt><dd>${a.kind === 'app' ? 'Linear app' : `API key of ${esc(a.viewer.name)}`}</dd>
+				${a.kind === 'app' ? `<dt>Scopes</dt><dd>${scopes(st.appScope ?? APP_SCOPES)}</dd>` : ''}
+				<dt>Connected by</dt><dd>${esc(a.connectedBy?.name ?? 'unknown')}${a.connectedAt ? `, ${utc(a.connectedAt)}` : ''}</dd>
+				<dt>Webhook</dt><dd>${st.webhook ? `Last delivery ${relative(st.lastWebhook)}` : 'Not configured; Linear is polled'}</dd>
+			</dl>
+			${mayChange ? `<form method="post" action="/linear/disconnect" onsubmit="return confirm('Disconnect Linear? Nothing is synced until it is connected again.')"><button class="secondary">Disconnect</button></form>` : ''}
+		</section>
+		<section>
+			<h2>Status</h2>
+			<dl>
+				<dt>Health</dt><dd>${h.ok ? 'OK' : `<strong class="bad">Failing</strong><ul>${h.problems.map((p) => `<li>${esc(p.message)}</li>`).join('')}</ul>`}</dd>
+				<dt>Last board → Linear</dt><dd>${relative(h.lastToLinear)}</dd>
+				<dt>Last Linear → board</dt><dd>${relative(h.lastToBoard)}</dd>
+				<dt>Last Linear poll</dt><dd>${relative(h.lastLinearCheck)}</dd>
+				${manager ? `<dt>Comments</dt><dd>${count('done')} synced, ${count('pending')} waiting, ${count('failed')} failed</dd>
+				<dt>Reactions</dt><dd>${st.reactions} synced</dd>` : ''}
+			</dl>
+		</section>`
+
+	const rules = a
 		? `<section>
-			<h2>Linking a board to an issue</h2>
-			<p>A board is linked to an issue when either:</p>
-			<ul>
-				<li>its link (Share → Copy link) is pasted into the issue’s description, a comment, or its links, by someone who can open the board. If the link is in several issues, the most recently pasted one applies.</li>
-				<li>its name contains the issue identifier, e.g. <code>${esc(keys[0] ?? 'ENG')}-123</code>. This takes precedence over pasted links. Teams: ${keys.map((k) => `<code>${esc(k)}</code>`).join(', ') || 'none'}.</li>
-			</ul>
-			<p>When a board is linked, its unresolved comment threads are copied to the issue; @mentions in them are not re-sent as notifications. After that, new threads and replies on the board are copied to the issue, and replies to those threads in Linear are copied to the board. ${st.topLevelToBoard ? 'New top-level comments on the issue become threads on the board.' : 'Other comments on the issue stay in Linear.'} A thread stays with the issue it was first copied to if the board’s link changes.</p>
+			<h2>Sync rules</h2>
+			<dl>
+				<dt>Linking</dt><dd>A board links to an issue whose description, comments or links contain the board’s URL, added by someone who can open the board; the most recent one wins. An issue identifier in the board name (${keys.map((k) => `<code>${esc(k)}</code>`).join(' ') || 'no teams'}) overrides that.</dd>
+				<dt>Threads</dt><dd>Unresolved board threads are copied to the linked issue, including those from before linking (without notifying @mentions). Replies sync both ways. A thread stays on its first issue.</dd>
+				<dt>Linear comments</dt><dd>${st.topLevelToBoard ? 'Top-level comments on a linked issue become board threads.' : 'Top-level comments stay in Linear.'}</dd>
+				<dt>Reactions</dt><dd>On synced comments, both ways. Board → Linear only for people whose authorization includes <code>write</code>.</dd>
+			</dl>
 		</section>`
 		: ''
 
+	const people = `<section>
+			<h2>People</h2>
+			${
+				st.grants.length
+					? `<table><thead><tr><th>Name</th><th>Email</th><th>Scopes</th><th>Granted</th></tr></thead><tbody>${st.grants
+							.map((g) => `<tr><td>${esc(g.name ?? '')}</td><td>${esc(g.email)}</td><td>${scopes(g.scope)}</td><td>${utc(g.updated_at)}</td></tr>`)
+							.join('')}</tbody></table>`
+					: '<p>None.</p>'
+			}
+			<p class="muted">Linear tokens stored from signing in. Without them, a person’s comments are posted by the app and their reactions aren’t sent.</p>
+		</section>`
+
 	const managerSections = !manager
 		? a
-			? `<section><p class="muted">Linked boards, waiting comments and the activity log are visible to ${person.adminsExist ? 'server admins' : esc(a.connectedBy?.name ?? 'the person who connected Linear')}.</p></section>`
+			? `<section><p class="muted">Linked boards, people, the queue and the activity log are visible to ${person.adminsExist ? 'server admins' : esc(a.connectedBy?.name ?? 'the person who connected Linear')}.</p></section>`
 			: ''
 		: `<section>
 			<h2>Linked boards</h2>
@@ -296,14 +344,7 @@ function page(st, person, { oauth, notice, error }) {
 			}
 			${broken.length ? `<h3>Not linked</h3><ul>${broken.map((b) => `<li><a href="${esc(st.origin)}/f/${esc(b.board_id)}">${esc(b.name)}</a>: ${esc(b.link_error)}</li>`).join('')}</ul>` : ''}
 		</section>
-		<section>
-			<h2>Settings</h2>
-			<form method="post" action="/linear/settings">
-				<p><label><input type="checkbox" name="topLevelToBoard"${st.topLevelToBoard ? ' checked' : ''}> Copy new top-level comments on a linked issue to the board</label></p>
-				<p class="muted">Each becomes a thread pinned above and to the left of the board’s content. If several boards are linked to the issue, it goes to the one used most recently. Off: they stay in Linear, and only replies to threads from the board are copied.</p>
-				<p><button>Save</button></p>
-			</form>
-		</section>
+		${people}
 		${
 			st.failed.length
 				? `<section>
@@ -318,12 +359,20 @@ function page(st, person, { oauth, notice, error }) {
 			st.waiting.length
 				? `<section>
 					<h2>Waiting</h2>
-					<p>Retried automatically with increasing delays (at most 10 minutes apart). After 24 hours a comment is moved to Failed.</p>
+					<p>Retried with increasing delays, at most 10 minutes apart; moved to Failed after 24 hours.</p>
 					<table><thead><tr><th>Direction</th><th>Comment</th><th>Waiting</th><th>Reason</th></tr></thead><tbody>${st.waiting.map((r) => `<tr><td>${direction(r)}</td><td>${esc(r.preview)}</td><td>${relative(r.queued_at).replace(' ago', '')}</td><td>${esc(r.error ?? '')}</td></tr>`).join('')}</tbody></table>
 					${st.failed.length ? '' : '<form method="post" action="/linear/retry"><button>Retry now</button></form>'}
 				</section>`
 				: ''
 		}
+		<section>
+			<h2>Settings</h2>
+			<form method="post" action="/linear/settings">
+				<p><label><input type="checkbox" name="topLevelToBoard"${st.topLevelToBoard ? ' checked' : ''}> Copy new top-level comments on a linked issue to the board</label></p>
+				<p class="muted">Each becomes a thread pinned above-left of the board’s content, on the most recently used board if several are linked to the issue.</p>
+				<p><button>Save</button></p>
+			</form>
+		</section>
 		<section>
 			<h2>Activity</h2>
 			${st.events.length ? `<table class="log"><tbody>${st.events.map((e) => `<tr class="${esc(e.level)}"><td class="when">${new Date(e.at).toISOString().slice(0, 19).replace('T', ' ')} UTC</td><td>${esc(e.message)}</td></tr>`).join('')}</tbody></table>` : '<p>None.</p>'}
@@ -341,7 +390,7 @@ header { display:flex; justify-content:space-between; align-items:baseline; bord
 h1 { font-size:20px; margin:0 } h2 { font-size:16px; margin:0 0 8px } h3 { font-size:14px; margin:16px 0 4px }
 section { padding:20px 0; border-bottom:1px solid var(--line) } section:last-child { border-bottom:0 }
 a { color:var(--accent) } .muted { color:var(--muted); font-size:13px } .bad { color:var(--bad) }
-code { font-size:13px } ul, ol { padding-left:20px; margin:6px 0 }
+code { font:13px ui-monospace,SFMono-Regular,Menlo,monospace } ul, ol { padding-left:20px; margin:6px 0 }
 dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 16px; margin:0 0 12px } dt { color:var(--muted) } dd { margin:0 } dd ul { margin:2px 0 }
 table { width:100%; border-collapse:collapse; font-size:14px; margin:8px 0 } th { text-align:left; font-weight:500; color:var(--muted) }
 th, td { padding:6px 8px 6px 0; border-bottom:1px solid var(--line); vertical-align:top } .log .when { white-space:nowrap; color:var(--muted); width:1% }
@@ -354,11 +403,12 @@ nav { font-size:14px; color:var(--muted) } form.inline { display:inline } button
 @media (max-width:600px) { table { display:block; overflow-x:auto } }
 </style></head>
 <body><main>
-<header><h1>Linear sync</h1><nav>Signed in as ${esc(person.name)}${email && email !== person.name ? ` (${esc(email)})` : ''} · <form method="post" action="/auth/sign-out" class="inline"><button class="link">Sign out</button></form> · <a href="/">Files</a></nav></header>
+<header><h1>Linear sync</h1><nav>${esc(person.name)}${email && email !== person.name ? ` (${esc(email)})` : ''}, ${role} · <form method="post" action="/auth/sign-out" class="inline"><button class="link">Sign out</button></form> · <a href="/">Files</a></nav></header>
 ${notice ? `<p class="message" role="status">${esc(notice)}</p>` : ''}
 ${error ? `<p class="message error" role="alert">${esc(error)}</p>` : ''}
-${statusSection}
-${linkingSection}
+${connection}
+${youSection}
 ${managerSections}
+${rules}
 </main></body></html>`
 }
