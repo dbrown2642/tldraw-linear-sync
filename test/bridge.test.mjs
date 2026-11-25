@@ -5,7 +5,8 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
-import { Bridge } from '../src/bridge.mjs'
+import { Bridge, reactionRecordId } from '../src/bridge.mjs'
+import { emojiForLinear } from '../src/emoji.mjs'
 import { openStore } from '../src/store.mjs'
 
 const ORIGIN = 'https://office.test'
@@ -28,6 +29,10 @@ class FakeClient extends EventEmitter {
 		if (this.failPuts-- > 0) throw new Error('connection closed (1006)')
 		this.pushed.push(...records)
 		for (const r of records) this.records.set(r.id, r)
+		return { action: 'commit' }
+	}
+	async remove(ids) {
+		for (const id of ids) this.records.delete(id)
 		return { action: 'commit' }
 	}
 	close() {}
@@ -65,6 +70,10 @@ class FakeLinear {
 	}
 	async commentsSince() {
 		return []
+	}
+	reactions = new Map() // comment id -> reactions
+	async reactionsOn(ids) {
+		return new Map(ids.filter((id) => this.reactions.has(id)).map((id) => [id, this.reactions.get(id)]))
 	}
 }
 
@@ -639,5 +648,78 @@ describe('health', () => {
 		t.store.upsertBoard({ board_id: BOARD, name: 'ENG-1 Secret plans', issue_key: 'ENG-1', issue_id: ISSUE.id })
 		const h = t.bridge.health()
 		assert.ok(!JSON.stringify(h.problems.map((p) => p.public)).includes('Secret'))
+	})
+})
+
+describe('reactions (Linear -> board)', () => {
+	const synced = async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1)] })
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await t.drain()
+		const linearId = t.store.comment('comment:a').linear_id
+		return { t, linearId }
+	}
+	const thumbs = (id = 'r1', email = 'alice@x.test') => ({ id, emoji: '+1', createdAt: new Date().toISOString(), user: { id: 'u', email } })
+
+	it('copies a Linear reaction to the board as the person who reacted', async () => {
+		const { t, linearId } = await synced()
+		t.linear.reactions.set(linearId, [thumbs()])
+		await t.bridge.copyReactions([linearId])
+		const r = t.client.byType('comment-reaction')
+		assert.equal(r.length, 1)
+		assert.deepEqual([r[0].commentId, r[0].userId, r[0].emoji, r[0].threadId], ['comment:a', 'dev:alice@x.test', '👍', 'comment-thread:a'])
+		assert.equal(r[0].id, reactionRecordId('comment:a', 'dev:alice@x.test', '👍'))
+	})
+
+	it('removes the board copy when the reaction is removed in Linear', async () => {
+		const { t, linearId } = await synced()
+		t.linear.reactions.set(linearId, [thumbs()])
+		await t.bridge.copyReactions([linearId])
+		t.linear.reactions.set(linearId, [])
+		await t.bridge.copyReactions([linearId])
+		assert.equal(t.client.byType('comment-reaction').length, 0)
+	})
+
+	it('doesn’t copy a reaction again after someone removed it on the board', async () => {
+		const { t, linearId } = await synced()
+		t.linear.reactions.set(linearId, [thumbs()])
+		await t.bridge.copyReactions([linearId])
+		await t.client.remove(t.client.byType('comment-reaction').map((r) => r.id))
+		await t.bridge.copyReactions([linearId])
+		assert.equal(t.client.byType('comment-reaction').length, 0)
+	})
+
+	it('leaves alone a matching reaction someone made on the board themselves', async () => {
+		const { t, linearId } = await synced()
+		const own = { id: reactionRecordId('comment:a', 'dev:alice@x.test', '👍'), typeName: 'comment-reaction', commentId: 'comment:a', threadId: 'comment-thread:a', pageId: 'page:page', userId: 'dev:alice@x.test', emoji: '👍', createdAt: 1, meta: {} }
+		t.client.records.set(own.id, own)
+		t.linear.reactions.set(linearId, [thumbs()])
+		await t.bridge.copyReactions([linearId])
+		t.linear.reactions.set(linearId, [])
+		await t.bridge.copyReactions([linearId])
+		assert.equal(t.client.records.get(own.id), own)
+	})
+
+	it('names people who never signed in by their Linear email, and skips emoji with no standard form', async () => {
+		const { t, linearId } = await synced()
+		t.linear.reactions.set(linearId, [thumbs('r1', 'dana@x.test'), { ...thumbs('r2'), emoji: 'partyparrot' }])
+		await t.bridge.copyReactions([linearId])
+		assert.deepEqual(t.client.byType('comment-reaction').map((r) => r.userId), ['dev:dana@x.test'])
+	})
+
+	it('handles a reaction webhook for a synced comment', async () => {
+		const { t, linearId } = await synced()
+		t.bridge.boardsReadyAt = 1
+		t.linear.reactions.set(linearId, [thumbs()])
+		await t.bridge.onWebhook({ type: 'Reaction', action: 'create', data: { id: 'r1', commentId: linearId, emoji: '+1' } })
+		assert.equal(t.client.byType('comment-reaction').length, 1)
+	})
+
+	it('maps Linear emoji names', () => {
+		assert.equal(emojiForLinear('+1'), '👍')
+		assert.equal(emojiForLinear('eyes'), '👀')
+		assert.equal(emojiForLinear('🦄'), '🦄')
+		assert.equal(emojiForLinear('custom_logo'), null)
 	})
 })

@@ -231,8 +231,11 @@ export class SyncClient extends EventEmitter {
 	 * (then the connection is dropped, since it's evidently broken).
 	 */
 	put(records) {
+		return this.push(Object.fromEntries(records.map((r) => [r.id, ['put', r]])))
+	}
+
+	push(diff) {
 		if (!this.isOpen) return Promise.reject(new Error('board connection is not open'))
-		const diff = Object.fromEntries(records.map((r) => [r.id, ['put', r]]))
 		const clientClock = this.clientClock++
 		return new Promise((resolve, reject) => {
 			const timer = setTimeout(() => {
@@ -243,6 +246,11 @@ export class SyncClient extends EventEmitter {
 			this.pending.set(clientClock, { resolve, reject, diff, timer })
 			this.send({ type: 'push', clientClock, diff })
 		})
+	}
+
+	/** Remove records by id. Resolves with the push_result, like put. */
+	remove(ids) {
+		return this.push(Object.fromEntries(ids.map((id) => [id, ['remove']])))
 	}
 
 	byType(typeName) {

@@ -27,6 +27,7 @@ const issues = [1, 2, 3].map((n) => ({ id: `i-eng-${n}`, identifier: `ENG-${n}`,
 const issueOf = (id) => issues.find((i) => i.id === id)
 const comments = []
 const attachments = []
+const reactions = [] // { id, commentId, emoji, createdAt, user: { id, email } }
 const calls = []
 const codes = new Map() // code -> { email, actor, scope, challenge, redirectUri }
 const tokens = new Map() // access token -> { email, actor, scope, expires }
@@ -41,6 +42,9 @@ const handlers = {
 	Users: () => ({ users: { nodes: users, pageInfo: empty } }),
 	Issue: ({ key, number }) => ({ issues: { nodes: issues.filter((i) => i.identifier === `${key}-${number}`) } }),
 	CommentExists: ({ id }) => ({ comments: { nodes: comments.filter((c) => c.id === id) } }),
+	CommentReactions: ({ ids }) => ({
+		comments: { nodes: comments.filter((c) => ids.includes(c.id)).map((c) => ({ id: c.id, reactions: reactions.filter((r) => r.commentId === c.id).map(({ commentId, ...r }) => r) })), pageInfo: empty },
+	}),
 	CommentById: ({ id }) => ({ comments: { nodes: comments.filter((c) => c.id === id) } }),
 	Comments: ({ ids, since }) => ({
 		comments: { nodes: comments.filter((c) => ids.includes(c.issue.id) && c.createdAt > since).sort((a, b) => a.createdAt.localeCompare(b.createdAt)), pageInfo: empty },
@@ -77,13 +81,14 @@ function add({ id = randomUUID(), issueId, body, parentId, user, createAsUser, d
 }
 
 function sendWebhook(c) {
+	deliver('Comment', 'create', { id: c.id, body: c.body, issueId: c.issue.id, parentId: c.parent?.id, userId: c.user.id, createdAt: c.createdAt })
+}
+
+function deliver(type, action, data) {
 	if (!env.MOCK_WEBHOOK_URL || !env.MOCK_WEBHOOK_SECRET || !appInstalled) return
-	const body = JSON.stringify({
-		action: 'create', type: 'Comment', createdAt: c.createdAt, webhookTimestamp: Date.now(),
-		data: { id: c.id, body: c.body, issueId: c.issue.id, parentId: c.parent?.id, userId: c.user.id, createdAt: c.createdAt },
-	})
+	const body = JSON.stringify({ action, type, createdAt: new Date().toISOString(), webhookTimestamp: Date.now(), data })
 	const signature = createHmac('sha256', env.MOCK_WEBHOOK_SECRET).update(body).digest('hex')
-	fetch(env.MOCK_WEBHOOK_URL, { method: 'POST', headers: { 'content-type': 'application/json; charset=utf-8', 'linear-signature': signature, 'linear-event': 'Comment', 'linear-delivery': randomUUID() }, body }).catch(() => {})
+	fetch(env.MOCK_WEBHOOK_URL, { method: 'POST', headers: { 'content-type': 'application/json; charset=utf-8', 'linear-signature': signature, 'linear-event': type, 'linear-delivery': randomUUID() }, body }).catch(() => {})
 }
 
 /** Who a request is from: the personal API key is Alice's; OAuth tokens are whoever approved. */
@@ -117,6 +122,22 @@ const server = createServer((req, res) => {
 			res.end(JSON.stringify(body))
 		}
 		if (url.pathname === '/_mock/comments') return json(200, { comments, calls, attachments })
+		// Test control: { commentId, userEmail, emoji } adds a reaction; { id } with ?remove removes one.
+		if (url.pathname === '/_mock/reaction') {
+			const b = JSON.parse(s || '{}')
+			if (url.searchParams.has('remove')) {
+				const i = reactions.findIndex((r) => r.id === b.id)
+				if (i < 0) return json(404, {})
+				const [r] = reactions.splice(i, 1)
+				deliver('Reaction', 'remove', { id: r.id, emoji: r.emoji, commentId: r.commentId, userId: r.user.id })
+				return json(200, r)
+			}
+			const u = users.find((x) => x.email === b.userEmail)
+			const r = { id: randomUUID(), commentId: b.commentId, emoji: b.emoji, createdAt: new Date().toISOString(), user: { id: u.id, email: u.email } }
+			reactions.push(r)
+			deliver('Reaction', 'create', { id: r.id, emoji: r.emoji, commentId: r.commentId, userId: u.id })
+			return json(200, r)
+		}
 		if (url.pathname === '/_mock/comment') {
 			const b = JSON.parse(s)
 			const issue = issues.find((i) => i.identifier === b.issue)

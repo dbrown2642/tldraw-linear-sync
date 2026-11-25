@@ -40,6 +40,17 @@ await fetch(`${MOCK}/_mock/comment`, { method: 'POST', body: JSON.stringify({ is
 await until(() => sc.byType('comment').find((c) => JSON.stringify(c.body).includes('alice in linear')))
 const fromLinear = sc.byType('comment').find((c) => JSON.stringify(c.body).includes('alice in linear'))
 check(fromLinear?.authorId === ad, 'Alice’s reply in Linear appears on the board from her browser, like her board comment')
+// Reactions made in Linear appear on the board (webhook), and go when removed in Linear.
+const mockReact = async (body, remove = false) => (await fetch(`${MOCK}/_mock/reaction${remove ? '?remove' : ''}`, { method: 'POST', body: JSON.stringify(body) })).json()
+const bobThumb = await mockReact({ commentId: root.id, userEmail: 'bob@example.test', emoji: '+1' })
+await mockReact({ commentId: root.id, userEmail: 'alice@example.test', emoji: 'rocket' })
+const reacted = await until(() => sc.byType('comment-reaction').length === 2, 10000)
+const rs = sc.byType('comment-reaction')
+check(reacted && rs.some((r) => r.emoji === '👍' && r.userId === bd) && rs.some((r) => r.emoji === '🚀' && r.userId === ad), `Linear reactions appear on the board as each person's (${rs.map((r) => r.emoji).join(' ')})`)
+await sleep(1500)
+for (const [n, p] of [['alice', alice], ['bob', bob]]) { await p.mouse.click(213, 185); await sleep(1200); await p.screenshot({ path: `captures/shots/reactions-${n}.png` }); await p.keyboard.press('Escape'); await sleep(300) }
+await mockReact({ id: bobThumb.id }, true)
+check(await until(() => sc.byType('comment-reaction').length === 1, 10000), 'a reaction removed in Linear is removed from the board')
 await sleep(2000)
 for (const [n, p] of [['alice', alice], ['bob', bob]]) { await p.mouse.click(213, 185); await sleep(1200); await p.screenshot({ path: `captures/shots/names-${n}.png` }); const names = await p.locator('text=/^(alice|bob|You|Anonymous)$/').allTextContents(); check(names.filter((x) => x === 'alice').length >= 2 && !names.includes('Anonymous') && !names.includes('You'), `${n} sees both comments as “alice” (${names.join(', ')})`) }
 sc.close(); await browser.close()

@@ -163,6 +163,30 @@ export class Linear {
 		return d.issues.nodes[0] ?? null
 	}
 
+	/**
+	 * The reactions on each of the given comments: Map of comment id -> reactions. Comments that no
+	 * longer exist are absent.
+	 * @returns {Promise<Map<string, { id: string, emoji: string, createdAt: string, user: { id: string, email: string | null } | null }[]>>}
+	 */
+	async reactionsOn(commentIds) {
+		const out = new Map()
+		for (let i = 0; i < commentIds.length; i += 50) {
+			const nodes = await this.all(
+				'CommentReactions',
+				`query CommentReactions($ids: [ID!], $after: String) {
+					comments(first: 50, after: $after, filter: { id: { in: $ids } }) {
+						nodes { id reactions { id emoji createdAt user { id email } } }
+						pageInfo { hasNextPage endCursor }
+					}
+				}`,
+				{ ids: commentIds.slice(i, i + 50) },
+				(d) => d.comments
+			)
+			for (const n of nodes) out.set(n.id, n.reactions)
+		}
+		return out
+	}
+
 	/** Comments on the given issues created after `since` (ISO), oldest first. */
 	async commentsSince(issueIds, since) {
 		if (!issueIds.length) return []

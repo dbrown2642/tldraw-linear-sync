@@ -65,6 +65,10 @@ const MIGRATIONS = [
 	(db) => addColumn(db, 'boards', 'card_title TEXT'),
 	// 5: each person's Linear tokens (from signing in), to post their comments as them.
 	`CREATE TABLE person_tokens (email TEXT PRIMARY KEY, name TEXT, tokens TEXT NOT NULL, updated_at INTEGER NOT NULL);`,
+	// 6: Linear reactions copied to boards. A row stays while the reaction exists in Linear, so a
+	// reaction removed on the board isn't copied again.
+	`CREATE TABLE reactions (linear_id TEXT PRIMARY KEY, comment_linear_id TEXT NOT NULL, board_id TEXT NOT NULL, tldraw_id TEXT NOT NULL);
+	CREATE INDEX reactions_comment ON reactions (comment_linear_id);`,
 ]
 
 function addColumn(db, table, column) {
@@ -223,6 +227,14 @@ export function openStore(path) {
 		waiting: (limit = 20) => /** @type {CommentRow[]} */ (any(q(`SELECT * FROM comments WHERE status = 'pending' ORDER BY queued_at LIMIT ?`).all(limit))),
 		oldestWaitingSince: () => /** @type {number | null} */ (any(q(`SELECT min(queued_at) t FROM comments WHERE status = 'pending'`).get()).t ?? null),
 		lastDone: (direction) => /** @type {number | null} */ (any(q(`SELECT max(done_at) t FROM comments WHERE direction = ? AND status = 'done'`).get(direction)).t ?? null),
+
+		// ----- reactions (Linear -> board) -----
+		/** @returns {{ linear_id: string, comment_linear_id: string, board_id: string, tldraw_id: string }[]} */
+		reactionsOn: (commentLinearId) => any(q('SELECT * FROM reactions WHERE comment_linear_id = ?').all(commentLinearId)),
+		addReaction: (r) => q('INSERT OR IGNORE INTO reactions (linear_id, comment_linear_id, board_id, tldraw_id) VALUES (?, ?, ?, ?)').run(r.linear_id, r.comment_linear_id, r.board_id, r.tldraw_id),
+		deleteReaction: (linearId) => q('DELETE FROM reactions WHERE linear_id = ?').run(linearId),
+		/** Comments on boards (either direction) created since `since`, newest first. */
+		commentsOnBoardsSince: (since) => /** @type {CommentRow[]} */ (any(q(`SELECT * FROM comments WHERE status = 'done' AND created_at >= ? ORDER BY created_at DESC`).all(since))),
 
 		// ----- devices -----
 		/** The person a device belongs to, or null if unknown or disputed. */

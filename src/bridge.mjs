@@ -5,6 +5,7 @@
 // Jobs run on timers and never throw: failures are recorded and surface through health().
 import { boardLink } from './deep-link.mjs'
 import { boardCommentIdFor, boardThreadIdFor, linearIdFor } from './ids.mjs'
+import { emojiForLinear } from './emoji.mjs'
 import { Linear, LinearError, OWN_CARD_SUBTITLES } from './linear.mjs'
 import { refreshTokens } from './linear-oauth.mjs'
 import { emailOf, isSignInId } from './office.mjs'
@@ -14,7 +15,12 @@ import { SyncClient } from './sync-client.mjs'
 // Linear allows 2,500 requests an hour per person for API keys (shared with everything else using
 // that person's account) and 5,000 for an app. Polling costs ~180 (comments, every 20 s) + ~60
 // (links, every minute) + ~6 (people) an hour; with the webhook, comments are polled every 2 min.
-const EVERY = { boards: 5_000, linear: 20_000, links: 60_000, drain: 2_000, users: 10 * 60_000 }
+const EVERY = { boards: 5_000, linear: 20_000, links: 60_000, drain: 2_000, users: 10 * 60_000, reactions: 60_000 }
+// Reactions: re-read those on comments from the last 30 days, every 2 minutes, or every 15 with the
+// webhook (which delivers them at once).
+const REACTIONS_LOOKBACK_MS = 30 * 24 * 3600_000
+const REACTIONS_EVERY_MS = 2 * 60_000
+const REACTIONS_WITH_WEBHOOK_MS = 15 * 60_000
 const MIN_MS_BETWEEN_POSTS = 1_000
 const POLL_WITH_WEBHOOK_MS = 2 * 60_000 // with the webhook, polling is only a safety net
 const GIVE_UP_AFTER_MS = 24 * 3600_000 // then a person decides (settings page → Retry)
@@ -30,6 +36,7 @@ const JOB_LABEL = {
 	users: 'Loading Linear people',
 	boards: 'Reaching tldraw office',
 	drain: 'Sending comments',
+	reactions: 'Copying Linear reactions to boards',
 }
 
 // Health thresholds.
@@ -118,6 +125,7 @@ export class Bridge {
 		every('linear', () => this.pollLinear())
 		every('links', () => this.scanBoardLinks())
 		every('drain', () => this.drain())
+		every('reactions', () => this.pollReactions())
 	}
 
 	stop() {
@@ -722,6 +730,11 @@ export class Bridge {
 			return
 		}
 		if (!this.linear) return
+		if (payload.type === 'Reaction') {
+			const commentId = payload.data?.commentId
+			if (this.boardsReadyAt && commentId && this.store.commentByLinear(commentId)) await this.copyReactions([commentId])
+			return
+		}
 		if (payload.type === 'Comment' && this.store.commentByLinear(payload.data?.id)) return // posted by the bridge
 		if (this.mentionsBoardLink(payload)) this.scanLinksSoon()
 		if (payload.type !== 'Comment' || payload.action !== 'create') return
@@ -773,6 +786,67 @@ export class Bridge {
 				this.scanLinksSoon()
 			}
 		})
+	}
+
+	// ---------- reactions (Linear -> board) ----------
+
+	async pollReactions() {
+		if (!this.linear || !this.boardsReadyAt) return SKIPPED
+		if (this.now() - (this.lastReactionsAt ?? 0) < (this.webhookSecret ? REACTIONS_WITH_WEBHOOK_MS : REACTIONS_EVERY_MS)) return SKIPPED
+		this.lastReactionsAt = this.now()
+		await this.copyReactions(this.store.commentsOnBoardsSince(this.now() - REACTIONS_LOOKBACK_MS).map((c) => c.linear_id))
+	}
+
+	/**
+	 * Make the board's copies of Linear reactions on these (synced) comments match Linear: add new
+	 * ones, remove ones deleted in Linear. Reactions go one way: tldraw office reactions aren't sent
+	 * to Linear (adding a reaction as someone needs Linear's full `write` permission).
+	 */
+	async copyReactions(linearCommentIds) {
+		const rows = linearCommentIds.map((id) => this.store.commentByLinear(id)).filter((r) => r?.status === 'done')
+		if (!rows.length) return
+		const inLinear = await this.linear.reactionsOn(rows.map((r) => r.linear_id))
+		const { people, users } = await this.office.directory()
+		const provider = this.self.id.split(':')[0]
+		for (const row of rows) {
+			const reactions = inLinear.get(row.linear_id)
+			const client = this.clients.get(row.board_id)
+			const comment = client?.records.get(row.tldraw_id)
+			if (!reactions || !client?.isOpen || !comment || comment.isDeleted) continue
+			const copied = this.store.reactionsOn(row.linear_id)
+			const known = new Set(copied.map((r) => r.linear_id))
+			const add = []
+			const added = []
+			for (const r of reactions) {
+				if (known.has(r.id)) continue
+				const emoji = emojiForLinear(r.emoji)
+				const email = r.user?.email?.toLowerCase()
+				if (!emoji || !email) continue
+				const person = people.find((p) => emailOf(p.id) === email)
+				// As with comments: their named browser, so the reaction is theirs on the board.
+				const userId = (person && this.namedDeviceOf(person.id, users)) ?? person?.id ?? `${provider}:${email}`
+				const id = reactionRecordId(row.tldraw_id, userId, emoji)
+				added.push({ linear_id: r.id, comment_linear_id: row.linear_id, board_id: row.board_id, tldraw_id: id })
+				if (client.records.has(id)) continue // they already reacted the same way on the board
+				add.push({
+					id, typeName: 'comment-reaction', commentId: row.tldraw_id, threadId: comment.threadId, pageId: comment.pageId,
+					userId, emoji, createdAt: Date.parse(r.createdAt) || this.now(), meta: { linear: { reactionId: r.id } },
+				})
+			}
+			const live = new Set(reactions.map((r) => r.id))
+			const gone = copied.filter((r) => !live.has(r.linear_id))
+			// Remove only the board's copy, not a reaction someone made on the board themselves.
+			const remove = gone.map((r) => r.tldraw_id).filter((id) => client.records.get(id)?.meta?.linear?.reactionId)
+			if (add.length) {
+				const result = await client.put(add)
+				if (result.action === 'discard') throw new Error('the board refused a reaction')
+			}
+			if (remove.length) await client.remove(remove)
+			this.store.tx(() => {
+				for (const r of added) this.store.addReaction(r)
+				for (const r of gone) this.store.deleteReaction(r.linear_id)
+			})
+		}
 	}
 
 	/** Called by polling and by the webhook. Safe to call twice. Returns true if it took the comment. */
@@ -971,3 +1045,7 @@ export function ago(t, now = Date.now()) {
 	if (s < 129600) return `${Math.round(s / 3600)} h`
 	return `${Math.round(s / 86400)} days`
 }
+
+/** tldraw office's id for a reaction: one per comment, person and emoji. */
+export const reactionRecordId = (commentId, userId, emoji) =>
+	`comment-reaction:${encodeURIComponent(commentId)}:${encodeURIComponent(userId)}:${encodeURIComponent(emoji)}`
