@@ -81,7 +81,7 @@ jobs:
           systemctl list-timers tldraw-backup.timer | grep -q tldraw-backup
           curl -fsSk https://localhost/healthz
           test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost/linear/health)" = 503   # not connected yet
-          curl -fsSk https://localhost/linear/agent-icon.png | head -c 8 | grep -q PNG   # public, for Linear
+          curl -fsSk --retry 15 --retry-delay 1 --retry-all-errors https://localhost/linear/agent-icon.png | head -c 8 | grep -q PNG   # public, for Linear (the bridge may still be starting)
           curl -sk -o /dev/null -w '%{redirect_url}\n' https://localhost/login | grep -q '^https://linear.app/oauth/authorize'
           sudo test "$(sudo stat -c %a /etc/tldraw-office.env)" = 640
           sudo grep -q '"linear:admin@example.test"' /var/lib/tldraw-office/office-server.json
