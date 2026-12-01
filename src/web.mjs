@@ -5,9 +5,13 @@
 //   /webhook             Linear webhook deliveries (public, verified by signature)
 //   /mcp, /oauth/*, /.well-known/oauth-*   agents (MCP); see mcp-http.mjs
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { PendingAuth, authorizeUrl, exchangeCode } from './linear-oauth.mjs'
 import { agentRoutes } from './mcp-http.mjs'
+
+/** The picture Linear shows beside comments agents wrote (assets/agent-icon.svg, as PNG). */
+const AGENT_ICON = readFileSync(new URL('../assets/agent-icon.png', import.meta.url))
 
 const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 const APP_SCOPES = 'read,comments:create,issues:create'
@@ -84,6 +88,11 @@ export function startWeb({ bridge, port, secret, oauth, webhookSecret }) {
 		if (url.pathname === '/health') {
 			const h = bridge.health()
 			return send(h.ok ? 200 : 503, JSON.stringify({ ok: h.ok, problems: h.problems.map((p) => p.public) }), 'application/json')
+		}
+
+		if (url.pathname === '/agent-icon.png' && req.method === 'GET') {
+			res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'public, max-age=86400' })
+			return res.end(AGENT_ICON)
 		}
 
 		if (url.pathname === '/webhook' && req.method === 'POST') {

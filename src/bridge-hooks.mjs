@@ -247,6 +247,8 @@ export function bridgeHooks({
 					? Response.json({ ok: false, problems: ['The bridge process is not running.'] }, { status: 503 })
 					: res
 			}
+			// Public, for Linear: the picture beside comments agents wrote.
+			if (url.pathname === '/linear/agent-icon.png' && request.method === 'GET') return proxyToBridge(request, url, null, '/agent-icon.png')
 			if (url.pathname === '/linear' || url.pathname.startsWith('/linear/')) {
 				const person = personOf(request, url)
 				if (!person) return Response.redirect(`${url.origin}${signInPath}?returnTo=${encodeURIComponent(url.pathname)}`, 302)

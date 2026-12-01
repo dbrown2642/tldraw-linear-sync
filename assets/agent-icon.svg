@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- The picture Linear shows beside comments an agent wrote on a board. Linear crops it round. -->
+  <rect width="256" height="256" fill="#3F7D6B"/>
+  <circle cx="128" cy="62" r="11" fill="#FFFFFF"/>
+  <rect x="123" y="62" width="10" height="26" fill="#FFFFFF"/>
+  <rect x="66" y="88" width="124" height="96" rx="32" fill="#FFFFFF"/>
+  <circle cx="104" cy="136" r="12" fill="#3F7D6B"/>
+  <circle cx="152" cy="136" r="12" fill="#3F7D6B"/>
+</svg>

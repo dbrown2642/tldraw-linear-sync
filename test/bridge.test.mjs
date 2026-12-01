@@ -408,6 +408,16 @@ describe('posting as the author', () => {
 		assert.equal(t.linear.comments[0].displayIconUrl, 'https://avatars.test/alice.png')
 	})
 
+	it('posts agents’ comments with the robot picture', async () => {
+		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1, { authorId: 'agent:Delta:dev1' })] })
+		await asApp(t)
+		await t.bridge.syncBoards()
+		await new Promise((r) => setTimeout(r, 10))
+		await t.drain()
+		assert.equal(t.linear.comments[0].createAsUser, "Delta (Alice's agent)")
+		assert.equal(t.linear.comments[0].displayIconUrl, `${t.bridge.origin}/linear/agent-icon.png`)
+	})
+
 	it('falls back to the app at once when Linear refuses the person’s permission, and forgets it', async () => {
 		const t = setup({ records: [thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1, { authorId: 'dev1' })] })
 		await asApp(t)

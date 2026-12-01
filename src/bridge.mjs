@@ -526,14 +526,14 @@ export class Bridge {
 		}
 	}
 
-	/** { name, email } for a tldraw author id. `email` is set only when the identity is verified. */
+	/** { name, email, agent? } for a tldraw author id. `email` is set only when the identity is verified. */
 	async authorOf(authorId) {
 		const { people, users } = await this.office.directory()
 		const agent = /^agent:(.+):([^:]*)$/.exec(authorId)
 		if (agent) {
 			const owner = agent[2] ? await this.authorOf(agent[2]) : null
 			const known = owner && owner.email
-			return { name: known ? `${agent[1]} (${owner.name}'s agent)` : `${agent[1]} (agent)`, email: null }
+			return { name: known ? `${agent[1]} (${owner.name}'s agent)` : `${agent[1]} (agent)`, email: null, agent: true }
 		}
 		// A sign-in id as a comment's author is a claim, not proof: tldraw stamps comments with a
 		// device id, so this only comes from a client that wrote it itself.
@@ -653,7 +653,9 @@ export class Bridge {
 		const named = !this.linear.isApp && !(author.email && author.email === poster)
 		// The name and picture Linear shows for them elsewhere.
 		const linearUser = this.linearUserByEmail(author.email)
-		const as = this.linear.isApp ? { createAsUser: linearUser?.displayName || author.name, displayIconUrl: linearUser?.avatarUrl ?? undefined } : {}
+		// Agents have no Linear profile; they get the bridge's robot picture.
+		const icon = author.agent ? `${this.origin}/linear/agent-icon.png` : linearUser?.avatarUrl ?? undefined
+		const as = this.linear.isApp ? { createAsUser: linearUser?.displayName || author.name, displayIconUrl: icon } : {}
 		if (!root) return { body: named ? `**${mdText(author.name)}:** ${text}` : text, author, ...as }
 		const name = `**${mdText(author.name)}**`
 		const board = this.store.board(boardId)
