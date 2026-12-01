@@ -224,7 +224,7 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 				instructions:
 					'Boards on this tldraw office server, as the person who connected you. Boards are where the team designs and reasons visually; read them like design docs. ' +
 					'Use list_boards to find a board, then read_board for its outline (text, layout, comments). Use export_board to see what the text leaves out: wireframes, screenshots, diagrams, hand-drawn marks. ' +
-					'On a large board, export the area you need (bounds from the outline), not the whole page: a whole tall board shrinks until its text is unreadable. ' +
+					'On a large board, export the area you need (bounds from the outline) rather than the whole page. ' +
 					'When you discuss a board with a person, show them the parts you refer to: export those areas and include the images in your reply if your client can display them, and give the board link. ' +
 					'Shapes are read-only here; to change a board, comment on it.',
 			}
