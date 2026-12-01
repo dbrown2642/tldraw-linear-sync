@@ -196,6 +196,16 @@ check(empty.isError && /empty/.test(empty.text ?? ''), 'export_board on an empty
 }
 const shapes = (await a.tool('read_board', { board: boardId })).data?.shapes ?? []
 check(shapes.some((s) => s.id === 'shape:e2enote' && s.text === 'Exported note'), 'read_board shows the note with its text', shapes)
+const full = await a.tool('read_board', { board: boardId, shapeIds: ['shape:e2enote'] })
+check(full.data?.shapes?.length === 1 && full.data.shapes[0].props?.color === 'yellow' && full.data.shapes[0].bounds?.x === 100, 'read_board with shapeIds gives the full record', full.data)
+const area = await a.tool('read_board', { board: boardId, bounds: { x: 0, y: 0, w: 50, h: 50 } })
+check(area.data?.shapes?.length === 0, 'read_board with bounds gives only the shapes in that area', area.data)
+const part = await a.tool('export_board', { board: boardId, bounds: { x: 100, y: 100, w: 100, h: 100 }, size: 'small' })
+check(part.result?.content?.some((c) => c.type === 'image') && /area x 100, y 100, w 100, h 100/.test(part.text ?? ''), 'export_board exports an area and says what it covers', part.text)
+const capped = await a.tool('export_board', { board: boardId, size: 'small' })
+check(/image (\d+)×(\d+)/.test(capped.text ?? '') && Math.max(...(capped.text ?? '').match(/image (\d+)×(\d+)/).slice(1).map(Number)) <= 800, 'size small keeps the image within 800 px', capped.text)
+const nothing = await a.tool('export_board', { board: boardId, bounds: { x: 5000, y: 5000, w: 10, h: 10 } })
+check(nothing.isError && /Nothing is drawn/.test(nothing.text ?? ''), 'exporting an empty area says so', nothing.text)
 const png = await a.tool('export_board', { board: boardId })
 const img = png.result?.content?.find((c) => c.type === 'image')
 const pngBytes = img ? Buffer.from(img.data, 'base64') : Buffer.alloc(0)

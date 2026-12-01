@@ -12,15 +12,17 @@
 import { stableId } from './ids.mjs'
 
 const TIMEOUT_MS = 60_000
-const MAX_SIDE_PX = 4096
 
 /** @type {Promise<unknown>} */
 let queue = Promise.resolve()
 
 /**
  * @param {{ origin: string, headers: Record<string, string> }} as  office.asPerson(person)
- * @param {{ boardId: string, pageId: string, format: 'png' | 'svg', shapeCount: number, personId: string, visitorName: string }} job
- * @returns {Promise<{ data: Buffer, mimeType: string, width: number, height: number }>}
+ * @param {{ boardId: string, pageId: string, format: 'png' | 'svg', shapeCount: number, personId: string, visitorName: string,
+ *   bounds?: { x: number, y: number, w: number, h: number }, shapeIds?: string[], maxSide: number }} job
+ *   bounds: only this area of the page; shapeIds: only these shapes. maxSide: longest side in pixels.
+ * @returns {Promise<{ empty?: boolean, data: Buffer, mimeType: string, width: number, height: number, scale: number,
+ *   area: { x: number, y: number, w: number, h: number }, pageBounds: { x: number, y: number, w: number, h: number } }>}
  */
 export function exportBoard(as, job) {
 	const run = queue.then(() => exportNow(as, job))
@@ -28,7 +30,7 @@ export function exportBoard(as, job) {
 	return run
 }
 
-async function exportNow(as, { boardId, pageId, format, shapeCount, personId, visitorName }) {
+async function exportNow(as, { boardId, pageId, format, shapeCount, personId, visitorName, bounds = undefined, shapeIds = undefined, maxSide }) {
 	let chromium
 	try {
 		;({ chromium } = await import('playwright-core'))
@@ -62,20 +64,29 @@ async function exportNow(as, { boardId, pageId, format, shapeCount, personId, vi
 		// Wait until the page has every shape the board holds (it loads over live sync).
 		await page.waitForFunction((n) => /** @type {any} */ (window).editor.getCurrentPageShapeIds().size >= n, shapeCount, { timeout: 30_000 })
 		const out = await page.evaluate(
-			async ({ format, maxSide }) => {
+			async ({ format, maxSide, bounds, shapeIds }) => {
 				const editor = /** @type {any} */ (window).editor
-				const ids = [...editor.getCurrentPageShapeIds()]
-				const bounds = editor.getCurrentPageBounds()
-				const scale = format === 'png' ? Math.min(2, maxSide / Math.max(bounds?.w ?? 1, bounds?.h ?? 1, 1)) : 1
-				const { blob, width, height } = await editor.toImage(ids, { format, background: true, padding: 32, scale })
+				const Box = editor.getViewportPageBounds().constructor
+				const plain = (b) => b && { x: b.x, y: b.y, w: b.w, h: b.h }
+				const pageBounds = plain(editor.getCurrentPageBounds())
+				let ids = [...editor.getCurrentPageShapeIds()]
+				if (shapeIds) ids = ids.filter((id) => shapeIds.includes(id))
+				const box = bounds ? new Box(bounds.x, bounds.y, bounds.w, bounds.h) : null
+				if (box) ids = ids.filter((id) => editor.getShapePageBounds(id)?.collides(box))
+				if (!ids.length) return { empty: true }
+				const padding = box ? 0 : 32
+				const area = box ?? editor.getShapesPageBounds(ids)
+				const scale = format === 'png' ? Math.min(2, maxSide / (Math.max(area.w, area.h) + 2 * padding)) : 1
+				const { blob, width, height } = await editor.toImage(ids, { format, background: true, padding, scale, ...(box && { bounds: box }) })
 				const bytes = new Uint8Array(await blob.arrayBuffer())
 				let s = ''
 				for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
-				return { base64: btoa(s), mimeType: blob.type, width, height }
+				return { base64: btoa(s), mimeType: blob.type, width, height, scale, area: plain(area), pageBounds }
 			},
-			{ format, maxSide: MAX_SIDE_PX }
+			{ format, maxSide, bounds: bounds ?? null, shapeIds: shapeIds ?? null }
 		)
-		return { data: Buffer.from(out.base64, 'base64'), mimeType: out.mimeType || (format === 'png' ? 'image/png' : 'image/svg+xml'), width: out.width, height: out.height }
+		if (out.empty) return /** @type {any} */ ({ empty: true })
+		return { ...out, data: Buffer.from(out.base64, 'base64'), mimeType: out.mimeType || (format === 'png' ? 'image/png' : 'image/svg+xml') }
 	} finally {
 		clearTimeout(timer)
 		await browser.close().catch(() => {})

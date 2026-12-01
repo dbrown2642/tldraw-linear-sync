@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
 import { bridgeHooks } from '../src/bridge-hooks.mjs'
 import { redirectAllowed, sqliteAdapter } from '../src/mcp-auth.mjs'
-import { agentName, boardIdFrom, readableShape, readableThreads, shapesOnPage } from '../src/mcp.mjs'
+import { agentName, boardIdFrom, outline, overlaps, pageBoundsOf, readableShape, readableThreads, shapesOnPage } from '../src/mcp.mjs'
 import { openStore } from '../src/store.mjs'
 
 const tempDir = () => mkdtempSync(join(tmpdir(), 'mcp-test-'))
@@ -149,5 +149,41 @@ describe('board readers', () => {
 		assert.equal(threads.length, 1)
 		assert.deepEqual(threads[0].comments.map((c) => [c.text, c.author]), [['first', 'Dana'], ['second', 'Dana']])
 		assert.deepEqual(threads[0].comments[0].reactions, [{ emoji: '👍', userId: 'u' }])
+	})
+})
+
+describe('outline', () => {
+	const rt = (t) => ({ type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: t }] }] })
+	const records = [
+		{ id: 'page:a', typeName: 'page' },
+		{ id: 'shape:frame', typeName: 'shape', type: 'frame', parentId: 'page:a', x: 100, y: 1000, props: { w: 400, h: 300, name: 'Flow' } },
+		{ id: 'shape:box', typeName: 'shape', type: 'geo', parentId: 'shape:frame', x: 10, y: 20, props: { geo: 'rectangle', w: 50, h: 40, richText: rt('Step 1'), color: 'red', dash: 'draw' } },
+		{ id: 'shape:note', typeName: 'shape', type: 'note', parentId: 'page:a', x: 0, y: 0, props: { scale: 1, growY: 10, richText: rt('Goal') } },
+		{ id: 'shape:arrow', typeName: 'shape', type: 'arrow', parentId: 'page:a', x: 5, y: 500, props: { richText: rt('') } },
+		{ id: 'shape:img', typeName: 'shape', type: 'image', parentId: 'page:a', x: 0, y: 2000, props: { w: 10, h: 10, assetId: 'asset:1' } },
+		{ id: 'asset:1', typeName: 'asset', props: { name: 'screenshot.png' } },
+		{ id: 'binding:1', typeName: 'binding', type: 'arrow', fromId: 'shape:arrow', toId: 'shape:note', props: { terminal: 'start' } },
+		{ id: 'binding:2', typeName: 'binding', type: 'arrow', fromId: 'shape:arrow', toId: 'shape:box', props: { terminal: 'end' } },
+	]
+	it('places shapes on the page through their parents', () => {
+		const b = pageBoundsOf(records)
+		assert.deepEqual(b.get('shape:box'), { x: 110, y: 1020, w: 50, h: 40 })
+		assert.deepEqual(b.get('shape:note'), { x: 0, y: 0, w: 200, h: 210 })
+		assert.deepEqual(b.get('shape:arrow'), { x: 5, y: 500 })
+	})
+	it('lists shapes top to bottom with text, arrow ends and image names, without styles', () => {
+		const o = outline(records, shapesOnPage(records, 'page:a'))
+		assert.deepEqual(o.map((s) => s.id), ['shape:note', 'shape:arrow', 'shape:frame', 'shape:box', 'shape:img'])
+		assert.deepEqual(o[3], { id: 'shape:box', type: 'geo', parentId: 'shape:frame', bounds: { x: 110, y: 1020, w: 50, h: 40 }, geo: 'rectangle', text: 'Step 1' })
+		assert.equal(o[2].text, 'Flow')
+		assert.deepEqual([o[1].start, o[1].end], ['shape:note', 'shape:box'])
+		assert.equal(o[1].text, undefined)
+		assert.equal(o[4].asset, 'screenshot.png')
+	})
+	it('tells which shapes overlap an area', () => {
+		const area = { x: 100, y: 1000, w: 100, h: 100 }
+		assert.ok(overlaps({ x: 110, y: 1020, w: 50, h: 40 }, area))
+		assert.ok(overlaps({ x: 150, y: 1050 }, area))
+		assert.ok(!overlaps({ x: 0, y: 0, w: 50, h: 50 }, area))
 	})
 })

@@ -10,6 +10,7 @@ import { exportBoard as defaultExport } from './export.mjs'
 import { fromMarkdown, toPlainText } from './richtext.mjs'
 import { randomId, SyncClient } from './sync-client.mjs'
 
+const SIZES = { small: 800, medium: 2000, large: 4000, full: 8000 }
 const json = (value) => ({ content: [{ type: /** @type {const} */ ('text'), text: JSON.stringify(value) }] })
 const fail = (message) => ({ content: [{ type: /** @type {const} */ ('text'), text: message }], isError: true })
 
@@ -50,6 +51,64 @@ export function readableShape(shape, { drawingPaths = false } = {}) {
 	if (!drawingPaths && Array.isArray(shape.props?.segments)) out.props.segments = `[${shape.props.segments.length} freehand segment(s) left out]`
 	return out
 }
+
+/**
+ * Where each shape is on the page: { x, y, w?, h? } in page coordinates (its parents' offsets
+ * added; rotation ignored). w and h come from the shape's own props where it has them (geo,
+ * frame, image, note, fixed-width text); other shapes report only their position.
+ */
+export function pageBoundsOf(records) {
+	const byId = new Map(records.map((r) => [r.id, r]))
+	const out = new Map()
+	const at = (shape, depth = 0) => {
+		if (out.has(shape.id)) return out.get(shape.id)
+		const parent = byId.get(shape.parentId)
+		const origin = parent?.typeName === 'shape' && depth < 100 ? at(parent, depth + 1) : { x: 0, y: 0 }
+		const p = shape.props ?? {}
+		const scale = p.scale ?? 1
+		const size =
+			typeof p.w === 'number' && typeof p.h === 'number' ? { w: p.w * scale, h: p.h * scale }
+			: shape.type === 'note' ? { w: 200 * scale, h: (200 + (p.growY ?? 0)) * scale }
+			: typeof p.w === 'number' && shape.type === 'text' && p.autoSize === false ? { w: p.w * scale }
+			: {}
+		const b = { x: Math.round(origin.x + (shape.x ?? 0)), y: Math.round(origin.y + (shape.y ?? 0)), ...Object.fromEntries(Object.entries(size).map(([k, v]) => [k, Math.round(v)])) }
+		out.set(shape.id, b)
+		return b
+	}
+	for (const r of records) if (r.typeName === 'shape') at(r)
+	return out
+}
+
+/** Whether a shape's page bounds overlap an area (a shape without a size counts as its position). */
+export const overlaps = (b, area) => b.x <= area.x + area.w && b.x + (b.w ?? 0) >= area.x && b.y <= area.y + area.h && b.y + (b.h ?? 0) >= area.y
+
+/**
+ * The board's outline: each shape cut down to what says what it is and where (tldraw's own field
+ * names; nothing added but `bounds` and `text`), in reading order, top to bottom. Arrows name the
+ * shapes they connect (from tldraw's arrow bindings), images their file name.
+ */
+export function outline(records, shapes) {
+	const bounds = pageBoundsOf(records)
+	const ends = new Map()
+	for (const b of records) if (b.typeName === 'binding' && b.type === 'arrow') ends.set(`${b.fromId}:${b.props?.terminal}`, b.toId)
+	const assets = new Map(records.filter((r) => r.typeName === 'asset').map((a) => [a.id, a]))
+	return shapes
+		.map((s) => {
+			const o = { id: s.id, type: s.type, parentId: s.parentId, bounds: bounds.get(s.id) }
+			if (s.type === 'geo') o.geo = s.props?.geo
+			const text = s.props?.richText ? toPlainText(s.props.richText) : s.props?.name || s.props?.text || ''
+			if (text.trim()) o.text = text.trim()
+			if (s.type === 'arrow') Object.assign(o, { start: ends.get(`${s.id}:start`) ?? null, end: ends.get(`${s.id}:end`) ?? null })
+			if (s.type === 'image' || s.type === 'video') o.asset = assets.get(s.props?.assetId)?.props?.name ?? null
+			if (s.props?.url) o.url = s.props.url
+			return o
+		})
+		.sort((a, b) => a.bounds.y - b.bounds.y || a.bounds.x - b.bounds.x)
+}
+
+const boundsSchema = z
+	.object({ x: z.number(), y: z.number(), w: z.number().positive(), h: z.number().positive() })
+	.describe('An area in page coordinates, as in the outline\'s bounds')
 
 /**
  * Comment threads as the app's getComments() returns them, plus each author's name.
@@ -182,27 +241,47 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 			{
 				title: 'Read a board',
 				description:
-					'A board page\'s shapes and the board\'s comment threads, in the format of the tldraw office app\'s getShapes() and getComments(): raw tldraw shape records (with "text" added for shapes that have rich text) and threads with plain-text comments.',
+					'A board page and its comment threads. By default, an outline: every shape with its id, type, parent, bounds (page coordinates) and text, top to bottom; arrows name the shapes they connect. ' +
+					'With shapeIds or bounds: the full tldraw records of those shapes (as the app\'s getShapes() returns them), for exact styles and positions. ' +
+					'To look at part of the board, pass an outline bounds to export_board.',
 				inputSchema: z.object({
 					board: z.string().describe('Board id or link'),
 					page: z.string().optional().describe('Page id or name; defaults to the first page'),
-					drawingPaths: z.boolean().optional().describe('Include freehand drawing path data (long, encoded). Default false.'),
+					shapeIds: z.array(z.string()).max(500).optional().describe('Full records for these shapes'),
+					bounds: boundsSchema.optional().describe('Full records for the shapes in this area (page coordinates)'),
+					drawingPaths: z.boolean().optional().describe('With full records: include freehand drawing path data (long, encoded). Default false.'),
 				}),
 				annotations: { readOnlyHint: true, openWorldHint: false },
 			},
-			guard(async ({ board, page, drawingPaths }) => {
+			guard(async ({ board, page, shapeIds, bounds, drawingPaths }) => {
 				const boardId = boardIdFrom(board)
 				if (!boardId) return fail('That is not a board id or link.')
 				const { as } = await ctx()
 				const { info, records, pages } = await load(as, boardId)
 				const chosen = page ? pages.find((p) => p.id === page || p.name.toLowerCase() === page.toLowerCase()) : pages[0]
 				if (!chosen) return fail(`No page "${page}". Pages: ${pages.map((p) => p.name).join(', ')}`)
+				const onPage = shapesOnPage(records, chosen.id)
+				const head = { board: { id: boardId, name: info.displayName ?? info.name ?? null, url: link(boardId) }, pages: pages.map((p) => ({ id: p.id, name: p.name })), page: { id: chosen.id, name: chosen.name } }
+				const threads = await readableThreads(records, nameOf)
+				if (!shapeIds && !bounds) {
+					const shapes = outline(records, onPage)
+					const xs = shapes.flatMap((s) => [s.bounds.x, s.bounds.x + (s.bounds.w ?? 0)])
+					const ys = shapes.flatMap((s) => [s.bounds.y, s.bounds.y + (s.bounds.h ?? 0)])
+					const pageBounds = shapes.length ? { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) } : null
+					return json({ ...head, pageBounds, shapes, comments: { supported: true, threads: threads.filter((t) => t.pageId === chosen.id) } })
+				}
+				const where = pageBoundsOf(records)
+				const wanted = onPage.filter((s) => (shapeIds ? shapeIds.includes(s.id) : true) && (bounds ? overlaps(where.get(s.id), bounds) : true))
+				if (shapeIds) {
+					const missing = shapeIds.filter((id) => !onPage.some((s) => s.id === id))
+					if (missing.length === shapeIds.length) return fail(`None of those shapes are on page "${chosen.name}".`)
+				}
+				const ids = new Set(wanted.map((s) => s.id))
 				return json({
-					board: { id: boardId, name: info.displayName ?? info.name ?? null, url: link(boardId) },
-					pages: pages.map((p) => ({ id: p.id, name: p.name })),
-					page: { id: chosen.id, name: chosen.name },
-					shapes: shapesOnPage(records, chosen.id).map((s) => readableShape(s, { drawingPaths })),
-					comments: { supported: true, threads: await readableThreads(records, nameOf) },
+					...head,
+					shapes: wanted.map((s) => ({ ...readableShape(s, { drawingPaths }), bounds: where.get(s.id) })),
+					bindings: records.filter((r) => r.typeName === 'binding' && (ids.has(r.fromId) || ids.has(r.toId))),
+					comments: { supported: true, threads: threads.filter((t) => t.pageId === chosen.id && (t.anchor?.type !== 'shape' || ids.has(t.anchor.shapeId))) },
 				})
 			})
 		)
@@ -281,28 +360,40 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 			{
 				title: 'Export a board as an image',
 				description:
-					'A board page exported by tldraw office itself, as with the app\'s Export as: every shape on the page, framed. PNG (default) to look at it; SVG embeds fonts and can be large.',
+					'A board page as an image, exported by tldraw office itself (as the app\'s Export as). By default the whole page. ' +
+					'Images are scaled to fit `size`, so on a large board text gets small: export an area (bounds from read_board\'s outline) or some shapes to see them at full detail. ' +
+					'SVG embeds fonts and can be large; use PNG to look at the board.',
 				inputSchema: z.object({
 					board: z.string().describe('Board id or link'),
-					format: z.enum(['png', 'svg']).optional().describe('Default png'),
 					page: z.string().optional().describe('Page id or name; defaults to the first page'),
+					bounds: boundsSchema.optional().describe('Only this area (page coordinates)'),
+					shapeIds: z.array(z.string()).max(500).optional().describe('Only these shapes, framed (like exporting a selection)'),
+					size: z.enum(['small', 'medium', 'large', 'full']).optional().describe('Longest side at most 800, 2000 (default), 4000 or 8000 px'),
+					format: z.enum(['png', 'svg']).optional().describe('Default png'),
 				}),
 				annotations: { readOnlyHint: true, openWorldHint: false },
 			},
-			guard(async ({ board, format, page }) => {
+			guard(async ({ board, page, bounds, shapeIds, size, format }) => {
 				const boardId = boardIdFrom(board)
 				if (!boardId) return fail('That is not a board id or link.')
 				const { person, as } = await ctx()
 				const { records, pages } = await load(as, boardId)
 				const chosen = page ? pages.find((p) => p.id === page || p.name.toLowerCase() === page.toLowerCase()) : pages[0]
 				if (!chosen) return fail(`No page "${page}". Pages: ${pages.map((p) => p.name).join(', ')}`)
-				const shapeCount = shapesOnPage(records, chosen.id).length
-				if (!shapeCount) return fail(`Page "${chosen.name}" is empty.`)
+				const onPage = shapesOnPage(records, chosen.id)
+				if (!onPage.length) return fail(`Page "${chosen.name}" is empty.`)
+				if (shapeIds && !shapeIds.some((id) => onPage.some((s) => s.id === id))) return fail(`None of those shapes are on page "${chosen.name}".`)
 				const kind = format ?? 'png'
-				const out = await exportBoard(as, { boardId, pageId: chosen.id, format: kind, shapeCount, personId: person.id, visitorName: `${agentName(authInfo?.extra?.clientName)} export (${agentName(person.name)})` })
+				const out = await exportBoard(as, {
+					boardId, pageId: chosen.id, format: kind, shapeCount: onPage.length, personId: person.id, bounds, shapeIds, maxSide: SIZES[size ?? 'medium'],
+					visitorName: `${agentName(authInfo?.extra?.clientName)} export (${agentName(person.name)})`,
+				})
+				if (out.empty) return fail('Nothing is drawn in that area.')
+				const r = (b) => `x ${Math.round(b.x)}, y ${Math.round(b.y)}, w ${Math.round(b.w)}, h ${Math.round(b.h)}`
+				const about = `${chosen.name}: area ${r(out.area)} of the page (${r(out.pageBounds)}); image ${out.width}×${out.height} px, ${(out.scale * 100).toFixed(0)}% scale.`
 				return kind === 'svg'
-					? { content: [{ type: 'resource', resource: { uri: `${link(boardId)}#export.svg`, mimeType: 'image/svg+xml', text: out.data.toString('utf8') } }] }
-					: { content: [{ type: 'image', data: out.data.toString('base64'), mimeType: out.mimeType }, { type: 'text', text: `${chosen.name}, ${out.width}×${out.height}` }] }
+					? { content: [{ type: 'text', text: about }, { type: 'resource', resource: { uri: `${link(boardId)}#export.svg`, mimeType: 'image/svg+xml', text: out.data.toString('utf8') } }] }
+					: { content: [{ type: 'image', data: out.data.toString('base64'), mimeType: out.mimeType }, { type: 'text', text: about }] }
 			})
 		)
 		return server
