@@ -545,7 +545,8 @@ export class Bridge {
 			return { name: p?.name || this.linearUserByEmail(email)?.name || email || 'Someone', email, viaDevice: false }
 		}
 		const device = this.store.device(authorId)
-		if (device) return { name: device.name, email: emailOf(device.person_id), viaDevice: true }
+		// The person's current name (they may have been renamed since the device was matched to them).
+		if (device) return { name: people.find((p) => p.id === device.person_id)?.name || device.name, email: emailOf(device.person_id), viaDevice: true }
 		// Unknown device: tldraw shows whatever name it chose for itself, which anyone can set.
 		const shown = users.find((u) => u.id === authorId)?.name
 		return { name: shown ? `${shown} (unverified)` : 'Someone', email: null }

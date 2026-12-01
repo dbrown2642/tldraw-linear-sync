@@ -6,12 +6,14 @@
 // time, so it uses memory only while exporting. While open, the page is on the board like a
 // visitor, named so others can see what it is.
 //
-// The page may only load from tldraw office itself: everything else (embeds, bookmark images,
-// any other site) is blocked. That keeps board content from pulling in outside code, which
+// The page may only load from tldraw office itself and tldraw's image host (images pasted from
+// tldraw.com): everything else (embeds, bookmark images, any other site) is blocked. That keeps board content from pulling in outside code, which
 // matters because Chromium's own sandbox can't run inside the bridge's systemd sandbox.
 import { stableId } from './ids.mjs'
 
 const TIMEOUT_MS = 60_000
+// Images pasted from tldraw.com keep their files on tldraw's image host.
+const TLDRAW_IMAGE_HOSTS = ['https://tldrawusercontent.com']
 
 /** @type {Promise<unknown>} */
 let queue = Promise.resolve()
@@ -44,8 +46,11 @@ async function exportNow(as, { boardId, pageId, format, shapeCount, personId, vi
 	const timer = setTimeout(() => browser.close().catch(() => {}), TIMEOUT_MS)
 	try {
 		const context = await browser.newContext({ extraHTTPHeaders: as.headers, viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' })
-		const own = new URL(as.origin).origin
-		await context.route('**/*', (route) => (new URL(route.request().url()).origin === own || route.request().url().startsWith('data:') || route.request().url().startsWith('blob:') ? route.continue() : route.abort('blockedbyclient')))
+		const allowed = new Set([new URL(as.origin).origin, ...TLDRAW_IMAGE_HOSTS])
+		await context.route('**/*', (route) => {
+			const url = route.request().url()
+			return allowed.has(URL.parse(url)?.origin ?? '') || url.startsWith('data:') || url.startsWith('blob:') ? route.continue() : route.abort('blockedbyclient')
+		})
 		// The page joins the board as a visitor with this tldraw device id and name (one id per person).
 		await context.addInitScript(
 			({ id, name }) => {
