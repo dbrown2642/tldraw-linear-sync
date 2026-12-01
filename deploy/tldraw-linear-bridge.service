@@ -15,6 +15,10 @@ User=tldraw-bridge
 WorkingDirectory=/opt/tldraw-linear-bridge
 EnvironmentFile=/etc/tldraw-office.env
 Environment=BRIDGE_DB=/var/lib/tldraw-linear-bridge/bridge.sqlite OFFICE_URL=http://127.0.0.1:3333 BRIDGE_PORT=3334
+# export_board (MCP) runs Chromium from here. Its own sandbox needs user namespaces, which this
+# service (RestrictNamespaces) and Ubuntu's AppArmor forbid; the page may only load tldraw office
+# itself (src/export.mjs), and this unit's sandbox still applies.
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/tldraw-browsers EXPORT_CHROMIUM_SANDBOX=off
 ExecStart=/usr/bin/node --no-warnings src/main.mjs
 Restart=always
 RestartSec=2

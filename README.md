@@ -1,6 +1,6 @@
 # tldraw office ↔ Linear comment sync
 
-Copies comment threads between tldraw office boards and Linear issues, in both directions.
+Copies comment threads between tldraw office boards and Linear issues, in both directions. Also serves an MCP endpoint, so coding agents can use boards without the tldraw office app (see [Agents](#agents-mcp)).
 
 ## Behavior
 
@@ -26,6 +26,31 @@ Copies comment threads between tldraw office boards and Linear issues, in both d
 
 `/linear` shows the workspace connection, status, the signed-in person's Linear authorization, and the sync rules; to admins also linked boards, each person's granted scopes, waiting and failed comments, settings, and activity. `/linear/health` is for uptime monitoring. See [docs/runbook.md](docs/runbook.md).
 
+## Agents (MCP)
+
+`<origin>/mcp` is a remote MCP server. Connect Claude Code with:
+
+```sh
+claude mcp add --transport http tldraw-office https://office.example.com/mcp
+```
+
+On first use the browser opens: the person signs in to tldraw office (Sign in with Linear) and approves the agent. The agent then acts as that person, and tldraw office applies their own board access.
+
+| Tool | What it does |
+|---|---|
+| `list_boards` | Boards the person can open, newest activity first. |
+| `create_board` | An empty board, owned by the person. |
+| `read_board` | A page's shapes and the board's comment threads, in the format of the tldraw office app's agent API (`getShapes`, `getComments`), with plain text added. Freehand drawing paths are left out unless asked for. |
+| `export_board` | PNG or SVG from tldraw office's own export, run in a headless browser on the server. |
+| `comment` | Reply to a thread, or start one on a shape or a point. Written as the person's agent (tldraw's `agent:<name>:<device>` author), and copied to Linear like any board comment. |
+
+Shapes are read-only. People see and disconnect their agents under **Agents** on `/linear`.
+
+How it works:
+- **Sign-in:** [oidc-provider](https://github.com/panva/node-oidc-provider) (OAuth 2.1: PKCE, Client ID Metadata Documents and Dynamic Client Registration, resource-bound tokens, refresh-token rotation), stored in the bridge database. Consent requires a tldraw office sign-in. Codes go only to loopback addresses, an app's private URL scheme, or hosts in `MCP_REDIRECT_HOSTS` (default `claude.ai,claude.com`).
+- **MCP:** the official SDK (`@modelcontextprotocol/server`), stateless JSON over HTTP; 2025-era clients are served too.
+- **Acting as the person:** the bridge calls tldraw office with its secret and `x-bridge-as: {"id": "<sign-in id>"}`; the sign-in module (`getUser`) answers with that person, under the name tldraw office already has for them. Only people of the configured sign-in provider who have signed in before can be named.
+
 ## Running locally
 
 Requires Node.js 22.13+ (`mise install`).
@@ -44,6 +69,7 @@ npm run start:oauth   # fake Linear, production setup: Sign in with Linear, app,
 npm run check            # type check; unit, fault and scenario tests; Linear schema validation
 npm run test:e2e         # browser end-to-end; requires `npm run start:mock`
 npm run test:e2e:oauth   # production path end-to-end; requires `npm run start:oauth`
+npm run test:e2e:mcp     # MCP: sign-in, tools, privacy between people, tokens; requires `npm run start:mock`
 ```
 
 CI (`.github/workflows/ci.yml`) runs all of these on every push and daily. It also runs `deploy/setup.sh` on a fresh Ubuntu 24.04 machine.
@@ -57,6 +83,7 @@ CI (`.github/workflows/ci.yml`) runs all of these on every push and daily. It al
 | `src/linear.mjs`, `src/linear-oauth.mjs` | Linear GraphQL client; OAuth with PKCE and token refresh. |
 | `src/store.mjs` | The bridge's SQLite state, with versioned migrations. |
 | `src/web.mjs` | `/linear` status page, `/health`, `/webhook`. |
-| `src/bridge-hooks.mjs`, `src/linear-signin.mjs` | Run inside tldraw office's sign-in module: bridge identity, connection log, `/linear` proxy, Sign in with Linear. |
+| `src/mcp.mjs`, `src/mcp-auth.mjs`, `src/mcp-http.mjs`, `src/export.mjs` | MCP tools, the OAuth server for MCP clients, their HTTP routes, board export. |
+| `src/bridge-hooks.mjs`, `src/linear-signin.mjs` | Run inside tldraw office's sign-in module: bridge identity (and acting as a person for MCP), connection log, `/linear` and MCP proxy, Sign in with Linear. |
 | `deploy/` | Server setup script, systemd units, backup, production sign-in module. |
 | `docs/` | [deploy.md](docs/deploy.md), [runbook.md](docs/runbook.md), [findings.md](docs/findings.md) (tldraw office internals). |

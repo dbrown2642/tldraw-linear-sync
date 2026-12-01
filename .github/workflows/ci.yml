@@ -33,6 +33,8 @@ jobs:
           set -a; . ./.env; set +a
           node dev/e2e.mjs | tee e2e.log
           ! grep -q '^FAIL' e2e.log
+          node --no-warnings dev/e2e-mcp.mjs | tee e2e-mcp.log
+          ! grep -q '^FAIL' e2e-mcp.log
       - if: failure()
         run: cat up.log || true
       - uses: actions/upload-artifact@v4

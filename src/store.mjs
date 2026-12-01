@@ -69,6 +69,13 @@ const MIGRATIONS = [
 	// reaction removed on the board isn't copied again.
 	`CREATE TABLE reactions (linear_id TEXT PRIMARY KEY, comment_linear_id TEXT NOT NULL, board_id TEXT NOT NULL, tldraw_id TEXT NOT NULL);
 	CREATE INDEX reactions_comment ON reactions (comment_linear_id);`,
+	// 7: the MCP sign-in server's records (clients, grants, codes, tokens), one row each; see mcp-auth.mjs.
+	`CREATE TABLE oauth (
+		model TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, grant_id TEXT, uid TEXT, user_code TEXT,
+		expires_at INTEGER, consumed_at INTEGER, PRIMARY KEY (model, id)
+	);
+	CREATE INDEX oauth_grant ON oauth (grant_id);
+	CREATE INDEX oauth_uid ON oauth (uid);`,
 ]
 
 function addColumn(db, table, column) {

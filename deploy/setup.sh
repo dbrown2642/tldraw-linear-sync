@@ -72,6 +72,18 @@ rsync -a --delete --exclude node_modules --exclude .git --exclude 'office-data*'
 (cd "$APP" && npm ci --omit=dev --no-audit --no-fund --loglevel=error)
 (cd "$APP" && dev/fetch-office.sh)
 
+echo "== Browser for board exports (MCP export_board)"
+# Playwright's headless Chromium and the system libraries it needs; kept outside $APP so code
+# updates don't remove it. Only runs during an export.
+install -d -m 755 /opt/tldraw-browsers
+(cd "$APP" && PLAYWRIGHT_BROWSERS_PATH=/opt/tldraw-browsers node node_modules/playwright-core/cli.js install --with-deps --only-shell chromium >/dev/null)
+chmod -R a+rX /opt/tldraw-browsers
+# A small swap file, so an export on a busy 2 GB server slows down instead of being killed.
+if ! swapon --show=NAME --noheadings | grep -q .; then
+	fallocate -l 1G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile
+	grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+
 echo "== Settings ($ENV_FILE)"
 [ -n "$BRIDGE_SECRET" ] || BRIDGE_SECRET=$(node -e 'console.log(require("crypto").randomBytes(24).toString("hex"))')
 umask 077

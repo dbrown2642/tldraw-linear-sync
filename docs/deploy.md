@@ -66,11 +66,16 @@ Health shows "OK" within a minute.
 
 People open `https://office.example.com` in a browser, or in the desktop app choose **Join server** and enter the same address. They sign in with Linear. In tldraw office they appear under their Linear username, as on their Linear comments; signing in sets the browser's display name to it.
 
+## 8. Agents (MCP)
+
+Nothing to set up: `https://office.example.com/mcp` works once the server is installed. `/linear` shows each person the command to connect Claude Code. Sign-in codes are sent only to the person's own machine, an app's private URL scheme, or the hosts in `MCP_REDIRECT_HOSTS` in `/etc/tldraw-office.env` (default `claude.ai,claude.com`, for Claude's web and desktop connectors).
+
 ## Locations on the server
 
 | What | Where |
 |---|---|
 | Code, pinned tldraw office build | `/opt/tldraw-linear-bridge` |
+| Headless Chromium for board exports | `/opt/tldraw-browsers` |
 | Settings and secrets | `/etc/tldraw-office.env` (readable by root and the `tldraw` group) |
 | tldraw office data | `/var/lib/tldraw-office` |
 | Bridge data (includes Linear credentials) | `/var/lib/tldraw-linear-bridge` |

@@ -6,15 +6,46 @@ export class Office {
 		this.peopleCache = { at: 0, people: [], users: [] }
 	}
 
-	async get(path) {
+	get(path) {
+		return this.request(path)
+	}
+
+	/**
+	 * @param {string} path
+	 * @param {{ method?: string, body?: unknown, headers?: Record<string, string> }} [options]
+	 */
+	async request(path, { method = 'GET', body = undefined, headers = this.headers } = {}) {
 		let res
 		try {
-			res = await fetch(this.origin + path, { headers: this.headers, signal: AbortSignal.timeout(10_000) })
+			res = await fetch(this.origin + path, {
+				method,
+				headers: body === undefined ? headers : { ...headers, 'content-type': 'application/json' },
+				body: body === undefined ? undefined : JSON.stringify(body),
+				signal: AbortSignal.timeout(30_000),
+			})
 		} catch (e) {
 			throw new Error(`can't reach tldraw office (${e.message})`)
 		}
-		if (!res.ok) throw new Error(`tldraw office ${path} answered ${res.status}`)
+		if (!res.ok) {
+			const detail = await res.json().catch(() => null)
+			throw Object.assign(new Error(`tldraw office ${path} answered ${res.status}${detail?.message ? `: ${detail.message}` : ''}`), { status: res.status })
+		}
 		return res.json()
+	}
+
+	/**
+	 * tldraw office's API as a signed-in person (see bridgeHooks().getUser): the server applies that
+	 * person's own access to boards. `headers` also work for a live-sync connection.
+	 * @param {{ id: string }} person
+	 */
+	asPerson(person) {
+		const headers = { ...this.headers, 'x-bridge-as': JSON.stringify({ id: person.id }) }
+		return {
+			headers,
+			origin: this.origin,
+			get: (path) => this.request(path, { headers }),
+			post: (path, body) => this.request(path, { method: 'POST', body, headers }),
+		}
 	}
 
 	info = () => this.get('/api/info')

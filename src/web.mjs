@@ -3,9 +3,11 @@
 //   /linear, /linear/*   settings and status page (signed-in people)
 //   /health              health summary for uptime monitors (public, no names)
 //   /webhook             Linear webhook deliveries (public, verified by signature)
+//   /mcp, /oauth/*, /.well-known/oauth-*   agents (MCP); see mcp-http.mjs
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import { PendingAuth, authorizeUrl, exchangeCode } from './linear-oauth.mjs'
+import { agentRoutes } from './mcp-http.mjs'
 
 const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 const APP_SCOPES = 'read,comments:create,issues:create'
@@ -57,6 +59,8 @@ export function startWeb({ bridge, port, secret, oauth, webhookSecret }) {
 	// make the page display arbitrary text.
 	const flashes = new Map()
 	const redirectUri = () => `${bridge.origin}/linear/oauth/callback`
+	const redirectHosts = (process.env.MCP_REDIRECT_HOSTS ?? 'claude.ai,claude.com').split(',').map((h) => h.trim()).filter(Boolean)
+	const agents = agentRoutes({ bridge, redirectHosts, readBody })
 
 	const server = createServer(async (req, res) => {
 		const send = (status, body, type = 'text/html; charset=utf-8') => {
@@ -92,6 +96,14 @@ export function startWeb({ bridge, port, secret, oauth, webhookSecret }) {
 			return
 		}
 
+		try {
+			if (await agents.handle(req, res, url)) return
+		} catch (e) {
+			bridge.store.log('error', `Agent request ${url.pathname} failed: ${e.stack ?? e.message}`)
+			if (!res.headersSent) return send(500, 'Internal error', 'text/plain')
+			return res.end()
+		}
+
 		// From the sign-in module (tldraw office process), never proxied from outside: see bridge-hooks.mjs.
 		if (url.pathname === '/person-token' && req.method === 'POST') {
 			let b
@@ -121,7 +133,9 @@ export function startWeb({ bridge, port, secret, oauth, webhookSecret }) {
 
 			if (req.method === 'GET' && url.pathname === '/linear') {
 				const flash = flashes.get(url.searchParams.get('m') ?? '')
-				return send(200, page(bridge.status(), person, { oauth: Boolean(oauth), notice: flash?.kind === 'notice' ? flash.text : null, error: flash?.kind === 'error' ? flash.text : null }))
+				const auth = agents.ready()?.auth
+				const connected = auth ? await auth.agentsOf(person.id) : []
+				return send(200, page(bridge.status(), person, { oauth: Boolean(oauth), notice: flash?.kind === 'notice' ? flash.text : null, error: flash?.kind === 'error' ? flash.text : null, agents: connected, mcpUrl: auth?.mcpUrl ?? `${bridge.origin}/mcp` }))
 			}
 
 			if (req.method === 'GET' && url.pathname === '/linear/connect') {
@@ -172,6 +186,11 @@ export function startWeb({ bridge, port, secret, oauth, webhookSecret }) {
 					if (!person.id?.includes('@')) return back('error', 'No Linear tokens are stored for you.')
 					bridge.forgetOwnTokens(person.id.slice(person.id.indexOf(':') + 1), person.name)
 					return back('notice', 'Your Linear tokens were deleted.')
+				}
+				if (url.pathname === '/linear/agents/disconnect') {
+					const auth = agents.ready()?.auth
+					const ok = auth ? await auth.disconnect(person.id, form.get('grantId') ?? '') : false
+					return ok ? back('notice', 'The agent was disconnected. It has to be approved again to use this server.') : back('error', 'No such agent is connected for you.')
 				}
 				if (url.pathname === '/linear/disconnect') {
 					if (!mayChange) return back('error', notAllowed)
@@ -225,7 +244,7 @@ const scopes = (scope) => {
 }
 const hasWrite = (scope) => String(scope ?? '').split(/[ ,]+/).some((x) => x === 'write' || x === 'admin')
 
-function page(st, person, { oauth, notice, error }) {
+function page(st, person, { oauth, notice, error, agents = [], mcpUrl = '' }) {
 	const a = st.account
 	const mayChange = canChange(person, a)
 	// Board names, comment text, people and the log can reveal invite-only boards: only the people
@@ -270,6 +289,24 @@ function page(st, person, { oauth, notice, error }) {
 			${!mine && a?.kind === 'app' ? '<p class="muted">Sign out and sign in again to grant access.</p>' : ''}
 			${mine ? `<form method="post" action="/linear/revoke" onsubmit="return confirm('Delete your stored Linear tokens? Your comments are then posted by the app, and your reactions are not sent.')"><button class="secondary">Delete my tokens</button></form>
 			<p class="muted">Stored on this server only. Revoking the app in Linear (Settings → Security &amp; access → Authorized applications) also ends it.</p>` : ''}
+		</section>`
+
+	const agentsSection = `<section>
+			<h2>Agents (MCP)</h2>
+			<p>A coding agent connected here can list and read the boards you can open, export them as images, create boards and comment, as you. It can’t edit shapes. The tldraw office app doesn’t need to be running.</p>
+			<p>Connect Claude Code:</p>
+			<p><code>claude mcp add --transport http tldraw-office ${esc(mcpUrl)}</code></p>
+			<p class="muted">Other agents: add <code>${esc(mcpUrl)}</code> as a remote MCP server (HTTP). On first use your browser opens to approve it.</p>
+			${
+				agents.length
+					? `<table><thead><tr><th>Connected agent</th><th>Since</th><th></th></tr></thead><tbody>${agents
+							.map(
+								(g) =>
+									`<tr><td>${esc(g.clientName ?? 'Unnamed app')}${/^https:/.test(g.clientId) ? ` <span class="muted">${esc(new URL(g.clientId).host)}</span>` : ''}</td><td>${utc(g.since)}</td><td><form method="post" action="/linear/agents/disconnect" class="inline"><input type="hidden" name="grantId" value="${esc(g.grantId)}"><button class="secondary">Disconnect</button></form></td></tr>`
+							)
+							.join('')}</tbody></table>`
+					: '<p class="muted">You have no agents connected.</p>'
+			}
 		</section>`
 
 	const connection = !a
@@ -408,6 +445,7 @@ ${notice ? `<p class="message" role="status">${esc(notice)}</p>` : ''}
 ${error ? `<p class="message error" role="alert">${esc(error)}</p>` : ''}
 ${connection}
 ${youSection}
+${agentsSection}
 ${managerSections}
 ${rules}
 </main></body></html>`

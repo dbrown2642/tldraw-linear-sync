@@ -70,6 +70,13 @@ To restore:
 
 Board edits made after the backup are lost. Comments made after the backup are synced again without duplicates, as long as they were made after 2026-11-20; comments synced before that date used random ids, so they can be posted again.
 
+## Agents (MCP)
+
+- **An agent can't connect.** The consent page names the reason. "This app can't be connected" means the client wants the sign-in sent to a website not in `MCP_REDIRECT_HOSTS`. Errors appear in the bridge log as `Agent request … failed`.
+- **Cut off an agent.** The person clicks **Disconnect** under Agents on `/linear`. That deletes its grant and every token from it at once. Reusing an old refresh token also ends the whole connection automatically.
+- **`export_board` fails with "the browser didn't start".** Re-run `deploy/setup.sh`; it installs Chromium into `/opt/tldraw-browsers`.
+- **The sign-in server's data** (registered clients, grants, tokens) is in the bridge database's `oauth` table and is backed up with it. Its signing keys are the `mcp_oauth_keys` setting; deleting it signs every agent out.
+
 ## Known limitations
 
 - tldraw office does not verify who wrote a comment: the browser sets the author (a device id). The page shown after signing in reports the browser's device id to the bridge and sets the browser's display name to the person's Linear username. The desktop app keeps its own preferences, so for it the bridge matches the device to a sign-in by timing (when exactly one signed-in person connects to the board just before the device appears). A signed-in person who deliberately copies a colleague's device id can make a board comment appear as theirs, on the board and, if the colleague allowed posting as themselves, from the colleague's own Linear account.
@@ -77,4 +84,6 @@ Board edits made after the backup are lost. Comments made after the backup are s
 - A board copied with its record ids intact (for example exported and imported again) is treated as the original.
 - After a restore, a link in an issue description counts as pasted at restore time, so it can take precedence over a link pasted in a comment more recently.
 - Linear allows 2,500 requests per hour per person for API keys, and 5,000 for an app. The bridge uses about 250 per hour (comments every 20 s, board links every minute, people every 10 minutes). With the webhook configured, it uses about 100 per hour, plus one request per new comment on a synced issue and one per delivery that contains a board link. When fewer than a quarter remain, the board-link and people checks pause; comment checks and sending continue.
+- `read_board` and `comment` load the whole board over live sync for each call; on very large boards that takes a few seconds. `export_board` loads tldraw office's web app in a headless browser (about 300 MB while it runs, one export at a time).
+- An agent's comment shows as "<agent> (<person>'s agent)" when the bridge knows one of the person's browsers, else "<agent> for <person> (agent)". In Linear it is posted by the app under that name.
 - Rich text is converted between tldraw and Markdown for paragraphs, line breaks, lists, bold, italic, code, links and mentions. Other formatting is sent as plain text.
