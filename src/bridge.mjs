@@ -98,6 +98,10 @@ export class Bridge {
 		this.refusedLinks = new Set()
 		/** @type {Map<string, Linear>} Linear clients that post as a person, by email */
 		this.personClients = new Map()
+		/** @type {Set<string>} Linear comment ids whose reactions changed on a board, awaiting sync */
+		this.reactionsDue = new Set()
+		/** @type {Set<string>} reaction refusals already logged */
+		this.reactionRefusals = new Set()
 		/** @type {Set<string> | null} board ids tldraw office has, as of the last check */
 		this.existingBoards = null
 		this.lastPostAt = 0
@@ -821,9 +825,9 @@ export class Bridge {
 	reactionsChangedOnBoard(tldrawCommentIds) {
 		for (const id of tldrawCommentIds) {
 			const row = this.store.comment(id)
-			if (row?.status === 'done') (this.reactionsDue ??= new Set()).add(row.linear_id)
+			if (row?.status === 'done') this.reactionsDue.add(row.linear_id)
 		}
-		if (!this.reactionsDue?.size || this.reactionsTimer) return
+		if (!this.reactionsDue.size || this.reactionsTimer) return
 		this.reactionsTimer = setTimeout(() => {
 			this.reactionsTimer = null
 			const ids = [...this.reactionsDue]
@@ -936,7 +940,7 @@ export class Bridge {
 		} catch (e) {
 			if (e?.code === 'network' || e?.code === 'RATELIMITED' || (e?.status ?? 0) >= 500) throw e
 			if (e?.isAuth) this.forgetPersonTokens(email, client, e.message)
-			else if (!(this.reactionRefusals ??= new Set()).has(e.message)) {
+			else if (!this.reactionRefusals.has(e.message)) {
 				this.reactionRefusals.add(e.message)
 				this.store.log('warn', `Linear refused a reaction by ${email}: ${e.message}`)
 			}
