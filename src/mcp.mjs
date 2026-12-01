@@ -92,6 +92,7 @@ export const overlaps = (b, area) => b.x <= area.x + area.w && b.x + (b.w ?? 0) 
 export function outline(records, shapes, measured = null) {
 	const estimated = pageBoundsOf(records)
 	const bounds = new Map(shapes.map((s) => [s.id, measured?.[s.id] ?? estimated.get(s.id)]))
+	const byId = new Map(records.map((r) => [r.id, r]))
 	const ends = new Map()
 	for (const b of records) if (b.typeName === 'binding' && b.type === 'arrow') ends.set(`${b.fromId}:${b.props?.terminal}`, b.toId)
 	const assets = new Map(records.filter((r) => r.typeName === 'asset').map((a) => [a.id, a]))
@@ -106,7 +107,12 @@ export function outline(records, shapes, measured = null) {
 			if (s.props?.url) o.url = s.props.url
 			return o
 		})
-		.sort((a, b) => a.bounds.y - b.bounds.y || a.bounds.x - b.bounds.x)
+		.sort((a, b) => a.bounds.y - b.bounds.y || a.bounds.x - b.bounds.x || depth(a.id) - depth(b.id))
+	// A group or frame starts where its first child does: list it before its children.
+	function depth(id, n = 0) {
+		const parent = byId.get(byId.get(id)?.parentId)
+		return parent?.typeName === 'shape' && n < 100 ? depth(parent.id, n + 1) : n
+	}
 }
 
 const boundsSchema = z
@@ -405,7 +411,7 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 					page: z.string().optional().describe('Page id or name; defaults to the first page'),
 					bounds: boundsSchema.optional().describe('Only this area (page coordinates)'),
 					shapeIds: z.array(z.string()).max(500).optional().describe('Only these shapes, framed (like exporting a selection)'),
-					size: z.enum(['small', 'medium', 'large', 'full']).optional().describe('Longest side of the image at most 800, 2000 (default), 4000 or 8000 px'),
+					size: z.enum(['small', 'medium', 'large', 'full']).optional().describe('Longest side of the image at most 800, 2000 (default), 4000 or 8000 px. For small text in a large area, use large or full.'),
 					format: z.enum(['png', 'svg']).optional().describe('Default png'),
 				}),
 				annotations: { readOnlyHint: true, openWorldHint: false },

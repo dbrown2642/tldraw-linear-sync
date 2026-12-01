@@ -19,6 +19,12 @@ const tempStore = () => openStore(join(mkdtempSync(join(tmpdir(), 'bridge-test-'
 const doc = (...content) => ({ type: 'doc', content: [{ type: 'paragraph', content }] })
 const text = (t, marks) => ({ type: 'text', text: t, ...(marks && { marks }) })
 
+describe('numbered lists', () => {
+	const list = (start, ...items) => ({ type: 'doc', content: [{ type: 'orderedList', attrs: { start }, content: items.map((t) => ({ type: 'listItem', content: [{ type: 'paragraph', content: [{ type: 'text', text: t }] }] })) }] })
+	it('keeps the list’s starting number', () => assert.equal(toMarkdown(list(2, 'Search for match')), '2. Search for match'))
+	it('numbers from 1 without a start', () => assert.equal(toMarkdown(list(null, 'a', 'b')), '1. a\n2. b'))
+})
+
 describe('ticketKeyIn', () => {
 	const keys = ['ENG', 'OPS']
 	it('finds a ticket id for a known team', () => assert.equal(ticketKeyIn('ENG-123 Ingestion flow', keys), 'ENG-123'))

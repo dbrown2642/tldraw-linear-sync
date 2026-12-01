@@ -33,7 +33,8 @@ export function toMarkdown(doc, { mention = (a) => `@${a.label ?? a.id}` } = {})
 			case 'bulletList':
 				return (n.content ?? []).map((li) => block(li, '- ')).join('\n')
 			case 'orderedList':
-				return (n.content ?? []).map((li, i) => block(li, `${i + 1}. `)).join('\n')
+				// A list can start at any number (tldraw stores "2. …" as a one-item list starting at 2).
+				return (n.content ?? []).map((li, i) => block(li, `${(Number(n.attrs?.start) || 1) + i}. `)).join('\n')
 			case 'listItem':
 				return (n.content ?? []).map((c, i) => block(c, i === 0 ? prefix : '  ')).join('\n')
 			case 'codeBlock':

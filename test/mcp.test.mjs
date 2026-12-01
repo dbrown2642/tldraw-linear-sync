@@ -180,6 +180,14 @@ describe('outline', () => {
 		assert.equal(o[1].text, undefined)
 		assert.equal(o[4].asset, 'screenshot.png')
 	})
+	it('lists a group before its children when they start at the same place', () => {
+		const recs = [
+			{ id: 'page:a', typeName: 'page' },
+			{ id: 'shape:child', typeName: 'shape', type: 'text', parentId: 'shape:group', x: 0, y: 0, props: {} },
+			{ id: 'shape:group', typeName: 'shape', type: 'group', parentId: 'page:a', x: 10, y: 10, props: {} },
+		]
+		assert.deepEqual(outline(recs, shapesOnPage(recs, 'page:a')).map((s) => s.id), ['shape:group', 'shape:child'])
+	})
 	it('uses tldraw office’s measured bounds when given', () => {
 		const o = outline(records, shapesOnPage(records, 'page:a'), { 'shape:arrow': { x: 5, y: 500, w: 300, h: 40 } })
 		assert.deepEqual(o.find((s) => s.id === 'shape:arrow').bounds, { x: 5, y: 500, w: 300, h: 40 })
