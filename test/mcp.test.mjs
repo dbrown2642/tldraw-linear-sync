@@ -174,7 +174,7 @@ describe('outline', () => {
 	it('lists shapes top to bottom with text, arrow ends and image names, without styles', () => {
 		const o = outline(records, shapesOnPage(records, 'page:a'))
 		assert.deepEqual(o.map((s) => s.id), ['shape:note', 'shape:arrow', 'shape:frame', 'shape:box', 'shape:img'])
-		assert.deepEqual(o[3], { id: 'shape:box', type: 'geo', parentId: 'shape:frame', bounds: { x: 110, y: 1020, w: 50, h: 40 }, geo: 'rectangle', text: 'Step 1' })
+		assert.deepEqual(o[3], { id: 'shape:box', type: 'geo', parentId: 'shape:frame', bounds: { x: 110, y: 1020, w: 50, h: 40 }, geo: 'rectangle', color: 'red', text: 'Step 1' })
 		assert.equal(o[2].text, 'Flow')
 		assert.deepEqual([o[1].start, o[1].end], ['shape:note', 'shape:box'])
 		assert.equal(o[1].text, undefined)

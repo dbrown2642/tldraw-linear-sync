@@ -100,6 +100,7 @@ export function outline(records, shapes, measured = null) {
 		.map((s) => {
 			const o = { id: s.id, type: s.type, parentId: s.parentId, bounds: bounds.get(s.id) }
 			if (s.type === 'geo') o.geo = s.props?.geo
+			if (s.props?.color) o.color = s.props.color
 			const text = s.props?.richText ? toPlainText(s.props.richText) : s.props?.name || s.props?.text || ''
 			if (text.trim()) o.text = text.trim()
 			if (s.type === 'arrow') Object.assign(o, { start: ends.get(`${s.id}:start`) ?? null, end: ends.get(`${s.id}:end`) ?? null })
@@ -278,8 +279,8 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 			{
 				title: 'Read a board',
 				description:
-					'A board page and its comments. By default, an outline: every shape except freehand drawings, with id, type, parentId, bounds (page coordinates, as tldraw office computes them) and text, top to bottom. ' +
-					'Arrows give the shapes their ends are attached to (start, end; null means that end is loose). Freehand drawings are listed apart, in `drawings`, with id and bounds only. ' +
+					'A board page and its comments. By default, an outline: every shape except freehand drawings, with id, type, parentId, color, bounds (page coordinates, as tldraw office computes them) and text, top to bottom. ' +
+					'Arrows give the shapes their ends are attached to (start, end; null means that end is loose). Freehand drawings are listed apart, in `drawings`, with id, color and bounds. ' +
 					'With shapeIds and/or bounds (both: shapes matching both): the full tldraw records of those shapes, as the app\'s getShapes() returns them, with only the comment threads on them. ' +
 					'To see part of the board, pass a shape\'s or an area\'s bounds to export_board.',
 				inputSchema: z.object({
@@ -315,7 +316,7 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 						pageBounds: m?.pageBounds ?? null,
 						...(boundsNote && { boundsNote }),
 						shapes,
-						...(drawings.length && { drawings: drawings.map((d) => ({ id: d.id, bounds: m?.bounds[d.id] ?? pageBoundsOf(records).get(d.id) })).sort((a, b) => a.bounds.y - b.bounds.y || a.bounds.x - b.bounds.x) }),
+						...(drawings.length && { drawings: drawings.map((d) => ({ id: d.id, color: d.props?.color, bounds: m?.bounds[d.id] ?? pageBoundsOf(records).get(d.id) })).sort((a, b) => a.bounds.y - b.bounds.y || a.bounds.x - b.bounds.x) }),
 						comments: { supported: true, threads },
 					})
 				}
@@ -346,7 +347,7 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 			{
 				title: 'Comment on a board',
 				description:
-					'Reply to a comment thread, or start a new one pinned to a shape or a point. Shown on the board as your agent\'s comment. On a board linked to a Linear issue, it is also copied to the issue. ' +
+					'Reply to a comment thread, or start a new one pinned to a shape or a point (without either, it is pinned just above-left of the page\'s content). Shown on the board as your agent\'s comment. On a board linked to a Linear issue, it is also copied to the issue. ' +
 					'Text is plain text or simple markdown; "@Name" mentions a person by their tldraw name.',
 				inputSchema: z.object({
 					board: z.string().describe('Board id or link'),
