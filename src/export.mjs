@@ -15,6 +15,17 @@ const TIMEOUT_MS = 60_000
 // Images pasted from tldraw.com keep their files on tldraw's image host.
 const TLDRAW_IMAGE_HOSTS = ['https://tldrawusercontent.com']
 
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024
+
+/** An image from an allowed host, fetched without any of the bridge's headers. */
+async function fetchImage(url) {
+	const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(15_000) })
+	const type = res.headers.get('content-type') ?? ''
+	if (!res.ok || !type.startsWith('image/') || Number(res.headers.get('content-length') ?? 0) > MAX_IMAGE_BYTES) return null
+	const body = Buffer.from(await res.arrayBuffer())
+	return body.length > MAX_IMAGE_BYTES ? null : { type, body }
+}
+
 /** @type {Promise<unknown>} */
 let queue = Promise.resolve()
 
@@ -46,10 +57,22 @@ async function exportNow(as, { boardId, pageId, format, shapeCount, personId, vi
 	const timer = setTimeout(() => browser.close().catch(() => {}), TIMEOUT_MS)
 	try {
 		const context = await browser.newContext({ extraHTTPHeaders: as.headers, viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' })
-		const allowed = new Set([new URL(as.origin).origin, ...TLDRAW_IMAGE_HOSTS])
-		await context.route('**/*', (route) => {
-			const url = route.request().url()
-			return allowed.has(URL.parse(url)?.origin ?? '') || url.startsWith('data:') || url.startsWith('blob:') ? route.continue() : route.abort('blockedbyclient')
+		const own = new URL(as.origin).origin
+		await context.route('**/*', async (route) => {
+			const request = route.request()
+			const url = request.url()
+			const origin = URL.parse(url)?.origin ?? ''
+			if (origin === own || url.startsWith('data:') || url.startsWith('blob:')) return route.continue()
+			// The page's requests carry the bridge's headers (secret included), so it never reaches another
+			// host itself: images from tldraw's image host are fetched here, without them.
+			if (TLDRAW_IMAGE_HOSTS.includes(origin) && request.method() === 'GET') {
+				const image = await fetchImage(url).catch(() => null)
+				return image ? route.fulfill({ status: 200, headers: { 'content-type': image.type, 'access-control-allow-origin': '*' }, body: image.body }) : route.abort('failed')
+			}
+			if (TLDRAW_IMAGE_HOSTS.includes(origin) && request.method() === 'OPTIONS') {
+				return route.fulfill({ status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET' } })
+			}
+			return route.abort('blockedbyclient')
 		})
 		// The page joins the board as a visitor with this tldraw device id and name (one id per person).
 		await context.addInitScript(
