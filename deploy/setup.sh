@@ -12,6 +12,8 @@
 # LINEAR_CLIENT_SECRET from the Linear OAuth application
 # LINEAR_WEBHOOK_SECRET  the application's webhook signing secret (optional; without it the
 #                      bridge polls Linear every 20 s instead)
+# MCP_REDIRECT_HOSTS   comma-separated websites MCP clients may receive sign-ins at (optional;
+#                      default claude.ai,claude.com; the person's own computer is always allowed)
 # ADMIN_EMAILS         comma-separated; server admins (own every board, manage the Linear connection).
 #                      Required on the first install.
 #
@@ -33,6 +35,7 @@ LINEAR_WORKSPACE=${LINEAR_WORKSPACE:-$(saved LINEAR_WORKSPACE)}
 LINEAR_CLIENT_ID=${LINEAR_CLIENT_ID:-$(saved LINEAR_CLIENT_ID)}
 LINEAR_CLIENT_SECRET=${LINEAR_CLIENT_SECRET:-$(saved LINEAR_CLIENT_SECRET)}
 LINEAR_WEBHOOK_SECRET=${LINEAR_WEBHOOK_SECRET:-$(saved LINEAR_WEBHOOK_SECRET)}
+MCP_REDIRECT_HOSTS=${MCP_REDIRECT_HOSTS:-$(saved MCP_REDIRECT_HOSTS)}
 BRIDGE_SECRET=$(saved BRIDGE_SECRET)
 ADMIN_EMAILS=${ADMIN_EMAILS:-}
 for v in DOMAIN LINEAR_WORKSPACE LINEAR_CLIENT_ID LINEAR_CLIENT_SECRET; do
@@ -95,6 +98,7 @@ LINEAR_WORKSPACE=$LINEAR_WORKSPACE
 LINEAR_CLIENT_ID=$LINEAR_CLIENT_ID
 LINEAR_CLIENT_SECRET=$LINEAR_CLIENT_SECRET
 LINEAR_WEBHOOK_SECRET=$LINEAR_WEBHOOK_SECRET
+MCP_REDIRECT_HOSTS=${MCP_REDIRECT_HOSTS:-claude.ai,claude.com}
 EOF
 chgrp tldraw "$ENV_FILE" && chmod 640 "$ENV_FILE"
 umask 022
