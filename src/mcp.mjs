@@ -119,6 +119,17 @@ const boundsSchema = z
 	.object({ x: z.number(), y: z.number(), w: z.number().positive(), h: z.number().positive() })
 	.describe('An area in page coordinates, as in the outline\'s bounds')
 
+/** The people a rich-text body @mentions: { id, label } from its mention nodes. */
+export function mentionsIn(doc) {
+	const out = []
+	const walk = (n) => {
+		if (n?.type === 'mention' && n.attrs?.id && !out.some((m) => m.id === n.attrs.id)) out.push({ id: n.attrs.id, label: n.attrs.label ?? null })
+		for (const c of n?.content ?? []) walk(c)
+	}
+	walk(doc)
+	return out
+}
+
 /**
  * Comment threads as the app's getComments() returns them, plus each author's name.
  * @param {any[]} records
@@ -135,6 +146,7 @@ export async function readableThreads(records, nameOf) {
 			mine.push({
 				id: c.id, authorId: c.authorId, author: await nameOf(c.authorId), createdAt: c.createdAt, editedAt: c.editedAt,
 				text: toPlainText(c.body ?? { type: 'doc', content: [] }),
+				mentions: mentionsIn(c.body),
 				reactions: reactions.filter((r) => r.commentId === c.id).map((r) => ({ emoji: r.emoji, userId: r.userId })),
 			})
 		}
@@ -267,7 +279,7 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 				title: 'Read a board',
 				description:
 					'A board page and its comments. By default, an outline: every shape except freehand drawings, with id, type, parentId, bounds (page coordinates, as tldraw office computes them) and text, top to bottom. ' +
-					'Arrows give the shapes their ends are attached to (start, end; null means that end is loose). Freehand drawings are counted in `omitted`. ' +
+					'Arrows give the shapes their ends are attached to (start, end; null means that end is loose). Freehand drawings are listed apart, in `drawings`, with id and bounds only. ' +
 					'With shapeIds and/or bounds (both: shapes matching both): the full tldraw records of those shapes, as the app\'s getShapes() returns them, with only the comment threads on them. ' +
 					'To see part of the board, pass a shape\'s or an area\'s bounds to export_board.',
 				inputSchema: z.object({
@@ -275,7 +287,7 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 					page: z.string().optional().describe('Page id or name; defaults to the first page'),
 					shapeIds: z.array(z.string()).max(500).optional().describe('Full records for these shapes'),
 					bounds: boundsSchema.optional().describe('Full records for the shapes overlapping this area (page coordinates)'),
-					drawingPaths: z.boolean().optional().describe('With full records: include freehand drawing path data (long, encoded). Default false.'),
+					drawingPaths: z.boolean().optional().describe('Full records of freehand drawings leave out their path data (long, encoded) unless this is true. Default false.'),
 				}),
 				annotations: { readOnlyHint: true, openWorldHint: false },
 			},
@@ -303,7 +315,7 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 						pageBounds: m?.pageBounds ?? null,
 						...(boundsNote && { boundsNote }),
 						shapes,
-						...(drawings.length && { omitted: { draw: drawings.length, note: 'freehand drawings (no text); read them by bounds or see them with export_board' } }),
+						...(drawings.length && { drawings: drawings.map((d) => ({ id: d.id, bounds: m?.bounds[d.id] ?? pageBoundsOf(records).get(d.id) })).sort((a, b) => a.bounds.y - b.bounds.y || a.bounds.x - b.bounds.x) }),
 						comments: { supported: true, threads },
 					})
 				}
@@ -411,7 +423,7 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 					page: z.string().optional().describe('Page id or name; defaults to the first page'),
 					bounds: boundsSchema.optional().describe('Only this area (page coordinates)'),
 					shapeIds: z.array(z.string()).max(500).optional().describe('Only these shapes, framed (like exporting a selection)'),
-					size: z.enum(['small', 'medium', 'large', 'full']).optional().describe('Longest side of the image at most 800, 2000 (default), 4000 or 8000 px. For small text in a large area, use large or full.'),
+					size: z.enum(['small', 'medium', 'large', 'full']).optional().describe('Longest side of the image at most 800, 2000 (default), 4000 or 8000 px. Agents are usually shown images at about 2000 px, so medium is enough to look; large and full are for saving the file.'),
 					format: z.enum(['png', 'svg']).optional().describe('Default png'),
 				}),
 				annotations: { readOnlyHint: true, openWorldHint: false },

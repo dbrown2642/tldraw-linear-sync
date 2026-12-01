@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
 import { bridgeHooks } from '../src/bridge-hooks.mjs'
 import { redirectAllowed, sqliteAdapter } from '../src/mcp-auth.mjs'
-import { agentName, boardIdFrom, outline, overlaps, pageBoundsOf, readableShape, readableThreads, shapesOnPage } from '../src/mcp.mjs'
+import { agentName, boardIdFrom, mentionsIn, outline, overlaps, pageBoundsOf, readableShape, readableThreads, shapesOnPage } from '../src/mcp.mjs'
 import { openStore } from '../src/store.mjs'
 
 const tempDir = () => mkdtempSync(join(tmpdir(), 'mcp-test-'))
@@ -198,5 +198,16 @@ describe('outline', () => {
 		assert.ok(overlaps({ x: 110, y: 1020, w: 50, h: 40 }, area))
 		assert.ok(overlaps({ x: 150, y: 1050 }, area))
 		assert.ok(!overlaps({ x: 0, y: 0, w: 50, h: 50 }, area))
+	})
+})
+
+describe('mentionsIn', () => {
+	it('lists each mentioned person once, with id and name', () => {
+		const doc = { type: 'doc', content: [{ type: 'paragraph', content: [
+			{ type: 'mention', attrs: { id: 'linear:bob@x.test', label: 'bob' } }, { type: 'text', text: ' and ' },
+			{ type: 'mention', attrs: { id: 'linear:carol@x.test', label: 'carol' } }, { type: 'mention', attrs: { id: 'linear:bob@x.test', label: 'bob' } },
+		] }] }
+		assert.deepEqual(mentionsIn(doc), [{ id: 'linear:bob@x.test', label: 'bob' }, { id: 'linear:carol@x.test', label: 'carol' }])
+		assert.deepEqual(mentionsIn(undefined), [])
 	})
 })
