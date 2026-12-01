@@ -180,6 +180,11 @@ describe('outline', () => {
 		assert.equal(o[1].text, undefined)
 		assert.equal(o[4].asset, 'screenshot.png')
 	})
+	it('uses tldraw office’s measured bounds when given', () => {
+		const o = outline(records, shapesOnPage(records, 'page:a'), { 'shape:arrow': { x: 5, y: 500, w: 300, h: 40 } })
+		assert.deepEqual(o.find((s) => s.id === 'shape:arrow').bounds, { x: 5, y: 500, w: 300, h: 40 })
+		assert.deepEqual(o.find((s) => s.id === 'shape:box').bounds, { x: 110, y: 1020, w: 50, h: 40 }, 'others fall back to estimates')
+	})
 	it('tells which shapes overlap an area', () => {
 		const area = { x: 100, y: 1000, w: 100, h: 100 }
 		assert.ok(overlaps({ x: 110, y: 1020, w: 50, h: 40 }, area))

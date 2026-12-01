@@ -6,7 +6,7 @@
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server'
 import * as z from 'zod'
 import { emailOf } from './office.mjs'
-import { exportBoard as defaultExport } from './export.mjs'
+import { exportBoard as defaultExport, measureBoard as defaultMeasure } from './export.mjs'
 import { fromMarkdown, toPlainText } from './richtext.mjs'
 import { randomId, SyncClient } from './sync-client.mjs'
 
@@ -85,10 +85,13 @@ export const overlaps = (b, area) => b.x <= area.x + area.w && b.x + (b.w ?? 0) 
 /**
  * The board's outline: each shape cut down to what says what it is and where (tldraw's own field
  * names; nothing added but `bounds` and `text`), in reading order, top to bottom. Arrows name the
- * shapes they connect (from tldraw's arrow bindings), images their file name.
+ * shapes their ends are attached to (tldraw's arrow bindings; null for a loose end), images their
+ * file name. `measured`: bounds from tldraw office's editor; without them, estimates from the records.
+ * @param {Record<string, { x: number, y: number, w: number, h: number }> | null} [measured]
  */
-export function outline(records, shapes) {
-	const bounds = pageBoundsOf(records)
+export function outline(records, shapes, measured = null) {
+	const estimated = pageBoundsOf(records)
+	const bounds = new Map(shapes.map((s) => [s.id, measured?.[s.id] ?? estimated.get(s.id)]))
 	const ends = new Map()
 	for (const b of records) if (b.typeName === 'binding' && b.type === 'arrow') ends.set(`${b.fromId}:${b.props?.terminal}`, b.toId)
 	const assets = new Map(records.filter((r) => r.typeName === 'asset').map((a) => [a.id, a]))
@@ -129,17 +132,33 @@ export async function readableThreads(records, nameOf) {
 				reactions: reactions.filter((r) => r.commentId === c.id).map((r) => ({ emoji: r.emoji, userId: r.userId })),
 			})
 		}
-		if (mine.length) threads.push({ id: t.id, pageId: t.pageId, anchor: t.anchor, createdBy: t.createdBy, createdAt: t.createdAt, resolved: t.resolved, comments: mine })
+		if (mine.length) threads.push({ id: t.id, pageId: t.pageId, anchor: t.anchor, createdBy: t.createdBy, createdByName: await nameOf(t.createdBy), createdAt: t.createdAt, resolved: t.resolved, comments: mine })
 	}
 	return threads
 }
 
 /**
  * @param {{ office: import('./office.mjs').Office, bridge: import('./bridge.mjs').Bridge,
- *   publicOrigin: () => string, makeClient?: (options: any) => any, exportBoard?: typeof defaultExport }} deps
+ *   publicOrigin: () => string, makeClient?: (options: any) => any, exportBoard?: typeof defaultExport, measureBoard?: typeof defaultMeasure }} deps
  */
-export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => new SyncClient(o), exportBoard = defaultExport }) {
+export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => new SyncClient(o), exportBoard = defaultExport, measureBoard = defaultMeasure }) {
 	const link = (boardId) => `${publicOrigin()}/f/${boardId}`
+
+	/**
+	 * Shape bounds from tldraw office's editor (headless), kept until the board changes (keyed by
+	 * its document clock). Null if measuring isn't possible; callers then estimate from the records.
+	 */
+	const measuredCache = new Map()
+	async function measured(as, visit, clock) {
+		const key = `${visit.boardId}:${visit.pageId}:${clock}`
+		if (measuredCache.has(key)) return measuredCache.get(key)
+		const result = await measureBoard(as, visit).catch(() => null)
+		if (result) {
+			measuredCache.set(key, result)
+			while (measuredCache.size > 30) measuredCache.delete(measuredCache.keys().next().value)
+		}
+		return result
+	}
 
 	/** The person behind a verified token, with the name tldraw office knows them by. */
 	async function personOf(authInfo) {
@@ -156,7 +175,7 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 	 * comments). tldraw office refuses if they can't open the board. With `use`, the connection
 	 * stays open for it (to write), else it's closed once loaded.
 	 * @template T
-	 * @param {(loaded: { info: any, client: any, records: any[], pages: any[] }) => Promise<T>} [use]
+	 * @param {(loaded: { info: any, client: any, records: any[], pages: any[], clock: number }) => Promise<T>} [use]
 	 */
 	async function load(as, boardId, use) {
 		const info = await as.get(`/api/boards/${encodeURIComponent(boardId)}`)
@@ -165,7 +184,7 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 		try {
 			const records = [...client.records.values()]
 			const pages = records.filter((r) => r.typeName === 'page').sort((a, b) => (a.index < b.index ? -1 : 1))
-			const loaded = { info, client, records, pages }
+			const loaded = { info, client, records, pages, clock: Number(client.serverClock) }
 			return use ? await use(loaded) : loaded
 		} finally {
 			client.close()
@@ -241,14 +260,15 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 			{
 				title: 'Read a board',
 				description:
-					'A board page and its comment threads. By default, an outline: every shape with its id, type, parent, bounds (page coordinates) and text, top to bottom; arrows name the shapes they connect. ' +
-					'With shapeIds or bounds: the full tldraw records of those shapes (as the app\'s getShapes() returns them), for exact styles and positions. ' +
-					'To look at part of the board, pass an outline bounds to export_board.',
+					'A board page and its comments. By default, an outline: every shape except freehand drawings, with id, type, parentId, bounds (page coordinates, as tldraw office computes them) and text, top to bottom. ' +
+					'Arrows give the shapes their ends are attached to (start, end; null means that end is loose). Freehand drawings are counted in `omitted`. ' +
+					'With shapeIds and/or bounds (both: shapes matching both): the full tldraw records of those shapes, as the app\'s getShapes() returns them, with only the comment threads on them. ' +
+					'To see part of the board, pass a shape\'s or an area\'s bounds to export_board.',
 				inputSchema: z.object({
 					board: z.string().describe('Board id or link'),
 					page: z.string().optional().describe('Page id or name; defaults to the first page'),
 					shapeIds: z.array(z.string()).max(500).optional().describe('Full records for these shapes'),
-					bounds: boundsSchema.optional().describe('Full records for the shapes in this area (page coordinates)'),
+					bounds: boundsSchema.optional().describe('Full records for the shapes overlapping this area (page coordinates)'),
 					drawingPaths: z.boolean().optional().describe('With full records: include freehand drawing path data (long, encoded). Default false.'),
 				}),
 				annotations: { readOnlyHint: true, openWorldHint: false },
@@ -256,32 +276,49 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 			guard(async ({ board, page, shapeIds, bounds, drawingPaths }) => {
 				const boardId = boardIdFrom(board)
 				if (!boardId) return fail('That is not a board id or link.')
-				const { as } = await ctx()
-				const { info, records, pages } = await load(as, boardId)
+				const { person, as } = await ctx()
+				const { info, records, pages, clock } = await load(as, boardId)
 				const chosen = page ? pages.find((p) => p.id === page || p.name.toLowerCase() === page.toLowerCase()) : pages[0]
 				if (!chosen) return fail(`No page "${page}". Pages: ${pages.map((p) => p.name).join(', ')}`)
 				const onPage = shapesOnPage(records, chosen.id)
+				if (shapeIds && !shapeIds.some((id) => onPage.some((s) => s.id === id))) return fail(`None of those shapes are on page "${chosen.name}".`)
 				const head = { board: { id: boardId, name: info.displayName ?? info.name ?? null, url: link(boardId) }, pages: pages.map((p) => ({ id: p.id, name: p.name })), page: { id: chosen.id, name: chosen.name } }
-				const threads = await readableThreads(records, nameOf)
+				const m = onPage.length
+					? await measured(as, { boardId, pageId: chosen.id, shapeCount: onPage.length, personId: person.id, visitorName: `${agentName(authInfo?.extra?.clientName)} (${agentName(person.name)})` }, clock)
+					: null
+				const boundsNote = m || !onPage.length ? undefined : 'Shape sizes could not be measured; bounds are estimates, and text, drawings, groups and arrows have a position only.'
+				const threads = (await readableThreads(records, nameOf)).filter((t) => t.pageId === chosen.id)
+
 				if (!shapeIds && !bounds) {
-					const shapes = outline(records, onPage)
-					const xs = shapes.flatMap((s) => [s.bounds.x, s.bounds.x + (s.bounds.w ?? 0)])
-					const ys = shapes.flatMap((s) => [s.bounds.y, s.bounds.y + (s.bounds.h ?? 0)])
-					const pageBounds = shapes.length ? { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) } : null
-					return json({ ...head, pageBounds, shapes, comments: { supported: true, threads: threads.filter((t) => t.pageId === chosen.id) } })
+					const drawings = onPage.filter((s) => s.type === 'draw' || s.type === 'highlight')
+					const shapes = outline(records, onPage.filter((s) => !drawings.includes(s)), m?.bounds)
+					return json({
+						...head,
+						pageBounds: m?.pageBounds ?? null,
+						...(boundsNote && { boundsNote }),
+						shapes,
+						...(drawings.length && { omitted: { draw: drawings.length, note: 'freehand drawings (no text); read them by bounds or see them with export_board' } }),
+						comments: { supported: true, threads },
+					})
 				}
-				const where = pageBoundsOf(records)
-				const wanted = onPage.filter((s) => (shapeIds ? shapeIds.includes(s.id) : true) && (bounds ? overlaps(where.get(s.id), bounds) : true))
-				if (shapeIds) {
-					const missing = shapeIds.filter((id) => !onPage.some((s) => s.id === id))
-					if (missing.length === shapeIds.length) return fail(`None of those shapes are on page "${chosen.name}".`)
-				}
+				const estimated = pageBoundsOf(records)
+				const where = (id) => m?.bounds[id] ?? estimated.get(id)
+				const wanted = onPage.filter((s) => (!shapeIds || shapeIds.includes(s.id)) && (!bounds || overlaps(where(s.id), bounds)))
 				const ids = new Set(wanted.map((s) => s.id))
+				const onThem = (t) => {
+					const a = t.anchor ?? {}
+					if (a.type === 'shape') return ids.has(a.shapeId)
+					if (!bounds || shapeIds) return false
+					if (a.type === 'point') return overlaps({ x: a.x, y: a.y }, bounds)
+					if (a.type === 'region') return overlaps(a, bounds)
+					return false
+				}
 				return json({
 					...head,
-					shapes: wanted.map((s) => ({ ...readableShape(s, { drawingPaths }), bounds: where.get(s.id) })),
+					...(boundsNote && { boundsNote }),
+					shapes: wanted.map((s) => ({ ...readableShape(s, { drawingPaths }), bounds: where(s.id) })),
 					bindings: records.filter((r) => r.typeName === 'binding' && (ids.has(r.fromId) || ids.has(r.toId))),
-					comments: { supported: true, threads: threads.filter((t) => t.pageId === chosen.id && (t.anchor?.type !== 'shape' || ids.has(t.anchor.shapeId))) },
+					comments: { supported: true, threads: threads.filter(onThem) },
 				})
 			})
 		)
@@ -361,14 +398,14 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 				title: 'Export a board as an image',
 				description:
 					'A board page as an image, exported by tldraw office itself (as the app\'s Export as). By default the whole page. ' +
-					'Images are scaled to fit `size`, so on a large board text gets small: export an area (bounds from read_board\'s outline) or some shapes to see them at full detail. ' +
+					'The image is scaled to fit `size`, so on a large board text gets small: export an area or some shapes (bounds and ids from read_board\'s outline) to see them in detail. ' +
 					'SVG embeds fonts and can be large; use PNG to look at the board.',
 				inputSchema: z.object({
 					board: z.string().describe('Board id or link'),
 					page: z.string().optional().describe('Page id or name; defaults to the first page'),
 					bounds: boundsSchema.optional().describe('Only this area (page coordinates)'),
 					shapeIds: z.array(z.string()).max(500).optional().describe('Only these shapes, framed (like exporting a selection)'),
-					size: z.enum(['small', 'medium', 'large', 'full']).optional().describe('Longest side at most 800, 2000 (default), 4000 or 8000 px'),
+					size: z.enum(['small', 'medium', 'large', 'full']).optional().describe('Longest side of the image at most 800, 2000 (default), 4000 or 8000 px'),
 					format: z.enum(['png', 'svg']).optional().describe('Default png'),
 				}),
 				annotations: { readOnlyHint: true, openWorldHint: false },
@@ -390,7 +427,7 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 				})
 				if (out.empty) return fail('Nothing is drawn in that area.')
 				const r = (b) => `x ${Math.round(b.x)}, y ${Math.round(b.y)}, w ${Math.round(b.w)}, h ${Math.round(b.h)}`
-				const about = `${chosen.name}: area ${r(out.area)} of the page (${r(out.pageBounds)}); image ${out.width}×${out.height} px, ${(out.scale * 100).toFixed(0)}% scale.`
+				const about = `${chosen.name}: area ${r(out.area)} of the page (${r(out.pageBounds)}); image ${out.width}×${out.height} px, ${Math.round(out.scale * 100)}% of page size.`
 				return kind === 'svg'
 					? { content: [{ type: 'text', text: about }, { type: 'resource', resource: { uri: `${link(boardId)}#export.svg`, mimeType: 'image/svg+xml', text: out.data.toString('utf8') } }] }
 					: { content: [{ type: 'image', data: out.data.toString('base64'), mimeType: out.mimeType }, { type: 'text', text: about }] }

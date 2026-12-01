@@ -28,22 +28,67 @@ async function fetchImage(url) {
 
 /** @type {Promise<unknown>} */
 let queue = Promise.resolve()
-
 /**
- * @param {{ origin: string, headers: Record<string, string> }} as  office.asPerson(person)
- * @param {{ boardId: string, pageId: string, format: 'png' | 'svg', shapeCount: number, personId: string, visitorName: string,
- *   bounds?: { x: number, y: number, w: number, h: number }, shapeIds?: string[], maxSide: number }} job
- *   bounds: only this area of the page; shapeIds: only these shapes. maxSide: longest side in pixels.
- * @returns {Promise<{ empty?: boolean, data: Buffer, mimeType: string, width: number, height: number, scale: number,
- *   area: { x: number, y: number, w: number, h: number }, pageBounds: { x: number, y: number, w: number, h: number } }>}
+ * One headless page at a time, for exports and measurements alike.
+ * @template T
+ * @param {() => Promise<T>} fn
+ * @returns {Promise<T>}
  */
-export function exportBoard(as, job) {
-	const run = queue.then(() => exportNow(as, job))
+const serially = (fn) => {
+	const run = queue.then(fn)
 	queue = run.catch(() => {})
 	return run
 }
 
-async function exportNow(as, { boardId, pageId, format, shapeCount, personId, visitorName, bounds = undefined, shapeIds = undefined, maxSide }) {
+/**
+ * @typedef {{ x: number, y: number, w: number, h: number }} Box
+ * @typedef {{ boardId: string, pageId: string, shapeCount: number, personId: string, visitorName: string }} Visit
+ */
+
+/**
+ * Export a board page, or part of it, as an image.
+ * @param {{ origin: string, headers: Record<string, string> }} as  office.asPerson(person)
+ * @param {Visit & { format: 'png' | 'svg', bounds?: Box, shapeIds?: string[], maxSide: number }} job
+ *   bounds: only this area of the page; shapeIds: only these shapes. maxSide: longest side in pixels.
+ * @returns {Promise<{ empty?: boolean, data: Buffer, mimeType: string, width: number, height: number, scale: number, area: Box, pageBounds: Box }>}
+ */
+export function exportBoard(as, job) {
+	return serially(() => onBoardPage(as, job, (page) => exportFrom(page, job)))
+}
+
+/**
+ * Every shape's bounds on a page, in page coordinates, as tldraw office's editor computes them
+ * (text, drawings, groups and arrows included).
+ * @param {{ origin: string, headers: Record<string, string> }} as
+ * @param {Visit} visit
+ * @returns {Promise<{ bounds: Record<string, Box>, pageBounds: Box | null }>}
+ */
+export function measureBoard(as, visit) {
+	return serially(() =>
+		onBoardPage(as, visit, (page) =>
+			page.evaluate(() => {
+				const editor = /** @type {any} */ (window).editor
+				const r = (b) => b && { x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.w), h: Math.round(b.h) }
+				const bounds = {}
+				for (const id of editor.getCurrentPageShapeIds()) bounds[id] = r(editor.getShapePageBounds(id))
+				return { bounds, pageBounds: r(editor.getCurrentPageBounds()) }
+			})
+		)
+	)
+}
+
+/** Width and height from a PNG's header. */
+const pngSize = (buf) =>
+	buf.length > 24 && buf.toString('latin1', 1, 4) === 'PNG' ? { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) } : null
+
+/**
+ * Open the board page as the person in a fresh headless browser, run `use(page)` once every shape
+ * has loaded, and close the browser.
+ * @template T
+ * @param {(page: any) => Promise<T>} use
+ * @returns {Promise<T>}
+ */
+async function onBoardPage(as, { boardId, pageId, shapeCount, personId, visitorName }, use) {
 	let chromium
 	try {
 		;({ chromium } = await import('playwright-core'))
@@ -56,7 +101,11 @@ async function exportNow(as, { boardId, pageId, format, shapeCount, personId, vi
 	})
 	const timer = setTimeout(() => browser.close().catch(() => {}), TIMEOUT_MS)
 	try {
-		const context = await browser.newContext({ extraHTTPHeaders: as.headers, viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' })
+		const context = await browser.newContext({
+			extraHTTPHeaders: as.headers,
+			viewport: { width: 1280, height: 800 },
+			serviceWorkers: 'block',
+		})
 		const own = new URL(as.origin).origin
 		await context.route('**/*', async (route) => {
 			const request = route.request()
@@ -67,10 +116,15 @@ async function exportNow(as, { boardId, pageId, format, shapeCount, personId, vi
 			// host itself: images from tldraw's image host are fetched here, without them.
 			if (TLDRAW_IMAGE_HOSTS.includes(origin) && request.method() === 'GET') {
 				const image = await fetchImage(url).catch(() => null)
-				return image ? route.fulfill({ status: 200, headers: { 'content-type': image.type, 'access-control-allow-origin': '*' }, body: image.body }) : route.abort('failed')
+				return image
+					? route.fulfill({ status: 200, headers: { 'content-type': image.type, 'access-control-allow-origin': '*' }, body: image.body })
+					: route.abort('failed')
 			}
 			if (TLDRAW_IMAGE_HOSTS.includes(origin) && request.method() === 'OPTIONS') {
-				return route.fulfill({ status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET' } })
+				return route.fulfill({
+					status: 204,
+					headers: { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET' },
+				})
 			}
 			return route.abort('blockedbyclient')
 		})
@@ -87,10 +141,22 @@ async function exportNow(as, { boardId, pageId, format, shapeCount, personId, vi
 		await page.goto(`${as.origin}/f/${encodeURIComponent(boardId)}`, { timeout: TIMEOUT_MS })
 		await page.waitForFunction(() => Boolean(/** @type {any} */ (window).editor), null, { timeout: 30_000 })
 		await page.evaluate((pageId) => {
-			/** @type {any} */ (window).editor.setCurrentPage(pageId)
+			;/** @type {any} */ (window).editor.setCurrentPage(pageId)
 		}, pageId)
 		// Wait until the page has every shape the board holds (it loads over live sync).
-		await page.waitForFunction((n) => /** @type {any} */ (window).editor.getCurrentPageShapeIds().size >= n, shapeCount, { timeout: 30_000 })
+		await page.waitForFunction((n) => /** @type {any} */ (window).editor.getCurrentPageShapeIds().size >= n, shapeCount, {
+			timeout: 30_000,
+		})
+		return await use(page)
+	} finally {
+		clearTimeout(timer)
+		await browser.close().catch(() => {})
+	}
+}
+
+/** @param {any} page */
+async function exportFrom(page, { format, bounds = undefined, shapeIds = undefined, maxSide }) {
+	{
 		const out = await page.evaluate(
 			async ({ format, maxSide, bounds, shapeIds }) => {
 				const editor = /** @type {any} */ (window).editor
@@ -104,8 +170,16 @@ async function exportNow(as, { boardId, pageId, format, shapeCount, personId, vi
 				if (!ids.length) return { empty: true }
 				const padding = box ? 0 : 32
 				const area = box ?? editor.getShapesPageBounds(ids)
-				const scale = format === 'png' ? Math.min(2, maxSide / (Math.max(area.w, area.h) + 2 * padding)) : 1
-				const { blob, width, height } = await editor.toImage(ids, { format, background: true, padding, scale, ...(box && { bounds: box }) })
+				// One image pixel per scaled page unit (pixelRatio 1), so maxSide is the real limit.
+				const scale = format === 'png' ? Math.min(4, maxSide / (Math.max(area.w, area.h) + 2 * padding)) : 1
+				const { blob, width, height } = await editor.toImage(ids, {
+					format,
+					background: true,
+					padding,
+					scale,
+					pixelRatio: 1,
+					...(box && { bounds: box }),
+				})
 				const bytes = new Uint8Array(await blob.arrayBuffer())
 				let s = ''
 				for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
@@ -114,9 +188,8 @@ async function exportNow(as, { boardId, pageId, format, shapeCount, personId, vi
 			{ format, maxSide, bounds: bounds ?? null, shapeIds: shapeIds ?? null }
 		)
 		if (out.empty) return /** @type {any} */ ({ empty: true })
-		return { ...out, data: Buffer.from(out.base64, 'base64'), mimeType: out.mimeType || (format === 'png' ? 'image/png' : 'image/svg+xml') }
-	} finally {
-		clearTimeout(timer)
-		await browser.close().catch(() => {})
+		const data = Buffer.from(out.base64, 'base64')
+		const size = pngSize(data) ?? { width: Math.round(out.width), height: Math.round(out.height) }
+		return { ...out, ...size, data, mimeType: out.mimeType || (format === 'png' ? 'image/png' : 'image/svg+xml') }
 	}
 }

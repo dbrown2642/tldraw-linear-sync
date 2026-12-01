@@ -196,14 +196,21 @@ check(empty.isError && /empty/.test(empty.text ?? ''), 'export_board on an empty
 }
 const shapes = (await a.tool('read_board', { board: boardId })).data?.shapes ?? []
 check(shapes.some((s) => s.id === 'shape:e2enote' && s.text === 'Exported note'), 'read_board shows the note with its text', shapes)
+const outlined = (await a.tool('read_board', { board: boardId })).data
+check(outlined?.pageBounds?.w > 0 && !outlined.boundsNote, 'the outline’s bounds come from tldraw office’s editor', outlined?.boundsNote ?? outlined?.pageBounds)
+const noteInOutline = outlined?.shapes?.find((s) => s.id === 'shape:e2enote')
+check(noteInOutline?.bounds?.w === 200 && noteInOutline.bounds.h >= 200, 'shapes have measured width and height', noteInOutline)
 const full = await a.tool('read_board', { board: boardId, shapeIds: ['shape:e2enote'] })
+check(Array.isArray(full.data?.comments?.threads) && full.data.comments.threads.length === 0, 'reading one shape leaves out threads that aren’t on it', full.data?.comments)
 check(full.data?.shapes?.length === 1 && full.data.shapes[0].props?.color === 'yellow' && full.data.shapes[0].bounds?.x === 100, 'read_board with shapeIds gives the full record', full.data)
 const area = await a.tool('read_board', { board: boardId, bounds: { x: 0, y: 0, w: 50, h: 50 } })
 check(area.data?.shapes?.length === 0, 'read_board with bounds gives only the shapes in that area', area.data)
 const part = await a.tool('export_board', { board: boardId, bounds: { x: 100, y: 100, w: 100, h: 100 }, size: 'small' })
 check(part.result?.content?.some((c) => c.type === 'image') && /area x 100, y 100, w 100, h 100/.test(part.text ?? ''), 'export_board exports an area and says what it covers', part.text)
 const capped = await a.tool('export_board', { board: boardId, size: 'small' })
-check(/image (\d+)×(\d+)/.test(capped.text ?? '') && Math.max(...(capped.text ?? '').match(/image (\d+)×(\d+)/).slice(1).map(Number)) <= 800, 'size small keeps the image within 800 px', capped.text)
+const cappedImg = Buffer.from(capped.result?.content?.find((c) => c.type === 'image')?.data ?? '', 'base64')
+const [w, h] = cappedImg.length > 24 ? [cappedImg.readUInt32BE(16), cappedImg.readUInt32BE(20)] : [0, 0]
+check(Math.max(w, h) <= 800 && Math.max(w, h) > 700 && (capped.text ?? '').includes(`image ${w}×${h} px`), 'size small keeps the image within 800 px, and the stated size is the real one', { w, h, text: capped.text })
 const nothing = await a.tool('export_board', { board: boardId, bounds: { x: 5000, y: 5000, w: 10, h: 10 } })
 check(nothing.isError && /Nothing is drawn/.test(nothing.text ?? ''), 'exporting an empty area says so', nothing.text)
 const png = await a.tool('export_board', { board: boardId })
