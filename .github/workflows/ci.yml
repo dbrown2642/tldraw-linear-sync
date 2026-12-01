@@ -27,7 +27,8 @@ jobs:
         run: |
           dev/fetch-office.sh
           npx playwright install --with-deps chromium
-          MOCK_LINEAR=1 dev/up.sh > up.log 2>&1 &
+          # As on the server (deploy/tldraw-linear-bridge.service): Ubuntu 24.04 doesn't let Chromium's sandbox start.
+          EXPORT_CHROMIUM_SANDBOX=off MOCK_LINEAR=1 dev/up.sh > up.log 2>&1 &
           for i in $(seq 1 30); do curl -fs localhost:3333/healthz && break; sleep 1; done
           sleep 3
           set -a; . ./.env; set +a
