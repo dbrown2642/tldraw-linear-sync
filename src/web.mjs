@@ -52,6 +52,9 @@ export function verifyWebhook(secret, rawBody, headers, now = Date.now()) {
  * @param {{ bridge: import('./bridge.mjs').Bridge, port: number, secret: string,
  *   oauth: ReturnType<typeof import('./linear-oauth.mjs').oauthConfig>, webhookSecret: string | null }} options
  */
+// Claude's web and desktop apps receive MCP sign-ins here.
+const DEFAULT_REDIRECT_URIS = 'https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback'
+
 export function startWeb({ bridge, port, secret, oauth, webhookSecret }) {
 	const secretBuf = Buffer.from(secret)
 	const trusted = (req) => {
@@ -63,8 +66,8 @@ export function startWeb({ bridge, port, secret, oauth, webhookSecret }) {
 	// make the page display arbitrary text.
 	const flashes = new Map()
 	const redirectUri = () => `${bridge.origin}/linear/oauth/callback`
-	const redirectHosts = (process.env.MCP_REDIRECT_HOSTS ?? 'claude.ai,claude.com').split(',').map((h) => h.trim()).filter(Boolean)
-	const agents = agentRoutes({ bridge, redirectHosts, readBody })
+	const redirectUris = (process.env.MCP_REDIRECT_URIS ?? DEFAULT_REDIRECT_URIS).split(',').map((h) => h.trim()).filter(Boolean)
+	const agents = agentRoutes({ bridge, redirectUris, readBody })
 
 	const server = createServer(async (req, res) => {
 		const send = (status, body, type = 'text/html; charset=utf-8') => {

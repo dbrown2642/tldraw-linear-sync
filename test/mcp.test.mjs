@@ -54,13 +54,14 @@ describe('sign-in storage (oidc-provider adapter)', () => {
 })
 
 describe('redirectAllowed', () => {
-	const hosts = ['claude.ai']
+	const hosts = ['https://claude.ai/api/mcp/auth_callback']
 	it('allows loopback http (the person’s own machine)', () => {
 		for (const u of ['http://localhost:5555/callback', 'http://127.0.0.1:1/cb', 'http://[::1]:8080/cb']) assert.ok(redirectAllowed(u, hosts), u)
 	})
 	it('allows an app’s private-use scheme', () => assert.ok(redirectAllowed('cursor.anysphere://oauth/callback', hosts)))
-	it('allows https only on listed hosts', () => {
+	it('allows https only to listed addresses, exactly', () => {
 		assert.ok(redirectAllowed('https://claude.ai/api/mcp/auth_callback', hosts))
+		for (const u of ['https://claude.ai/other/page', 'https://claude.ai/api/mcp/auth_callback/x', 'https://claude.ai/api/mcp/auth_callback?next=x', 'https://claude.ai:8443/api/mcp/auth_callback']) assert.ok(!redirectAllowed(u, hosts), u)
 		assert.ok(!redirectAllowed('https://evil.example/cb', hosts))
 		assert.ok(!redirectAllowed('https://claude.ai.evil.example/cb', hosts))
 	})

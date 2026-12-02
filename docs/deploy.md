@@ -68,7 +68,7 @@ People open `https://office.example.com` in a browser, or in the desktop app cho
 
 ## 8. Agents (MCP)
 
-Nothing to set up: `https://office.example.com/mcp` works once the server is installed. `/linear` shows each person the command to connect Claude Code. Sign-in codes are sent only to the person's own machine, an app's private URL scheme, or the hosts in `MCP_REDIRECT_HOSTS` in `/etc/tldraw-office.env` (default `claude.ai,claude.com`, for Claude's web and desktop connectors).
+Nothing to set up: `https://office.example.com/mcp` works once the server is installed. `/linear` shows each person the command to connect Claude Code. Sign-in codes are sent only to the person's own machine, an app's private URL scheme, or the exact addresses in `MCP_REDIRECT_URIS` in `/etc/tldraw-office.env` (default `https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback`, for Claude's web and desktop connectors).
 
 ## Locations on the server
 

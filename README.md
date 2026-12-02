@@ -47,7 +47,7 @@ On first use the browser opens: the person signs in to tldraw office (Sign in wi
 Shapes are read-only. People see and disconnect their agents under **Agents** on `/linear`.
 
 How it works:
-- **Sign-in:** [oidc-provider](https://github.com/panva/node-oidc-provider) (OAuth 2.1: PKCE, Client ID Metadata Documents and Dynamic Client Registration, resource-bound tokens, refresh-token rotation), stored in the bridge database. Consent requires a tldraw office sign-in. Codes go only to loopback addresses, an app's private URL scheme, or hosts in `MCP_REDIRECT_HOSTS` (default `claude.ai,claude.com`).
+- **Sign-in:** [oidc-provider](https://github.com/panva/node-oidc-provider) (OAuth 2.1: PKCE, Client ID Metadata Documents and Dynamic Client Registration, resource-bound tokens, refresh-token rotation), stored in the bridge database. Consent requires a tldraw office sign-in. Codes go only to loopback addresses, an app's private URL scheme, or the exact addresses in `MCP_REDIRECT_URIS` (default: Claude's callback on claude.ai and claude.com).
 - **MCP:** the official SDK (`@modelcontextprotocol/server`), stateless JSON over HTTP; 2025-era clients are served too.
 - **Acting as the person:** the bridge calls tldraw office with its secret and `x-bridge-as: {"id": "<sign-in id>"}`; the sign-in module (`getUser`) answers with that person, under the name tldraw office already has for them. Only people of the configured sign-in provider who have signed in before can be named.
 

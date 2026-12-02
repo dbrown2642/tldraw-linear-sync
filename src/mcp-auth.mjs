@@ -6,7 +6,7 @@
 // Clients identify themselves by a Client ID Metadata Document (the spec's preferred way) or, for
 // older clients, Dynamic Client Registration. Either way the person sees a consent page first, and
 // codes are only sent back to the person's own machine (loopback or an app's private URL scheme) or
-// to hosts listed in MCP_REDIRECT_HOSTS.
+// to the exact web addresses listed in MCP_REDIRECT_URIS.
 import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
 import { BlockList, isIP } from 'node:net'
@@ -18,12 +18,13 @@ const DAY = 24 * 3600
 
 const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 
-/** Where an authorization code may be sent: the person's machine, an app's own URL scheme, or a listed host. */
-export function redirectAllowed(uri, hosts) {
+/** Where an authorization code may be sent: the person's machine, an app's own URL scheme, or a listed web address. */
+export function redirectAllowed(uri, uris) {
 	const u = URL.parse(String(uri))
 	if (!u) return false
 	if (u.protocol === 'http:') return ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)
-	if (u.protocol === 'https:') return hosts.includes(u.hostname)
+	// Exactly a listed address: any other page on the same site could leak the code.
+	if (u.protocol === 'https:') return uris.some((x) => URL.parse(x)?.href === u.href)
 	// RFC 8252 private-use scheme (reverse domain name, e.g. cursor://...): opens an app on the same machine.
 	return /^[a-z][a-z0-9+-]*(\.[a-z0-9+-]+)+:$/.test(u.protocol)
 }
@@ -106,10 +107,10 @@ h1{font-size:18px}button{font:inherit;padding:6px 14px;margin-right:8px}code{fon
 })
 
 /**
- * @param {{ store: any, issuer: string, redirectHosts?: string[], now?: () => number }} options
+ * @param {{ store: any, issuer: string, redirectUris?: string[], now?: () => number }} options
  *   issuer: tldraw office's public origin. The MCP endpoint is `<issuer>/mcp`.
  */
-export function createAuthServer({ store, issuer, redirectHosts = [], now = Date.now }) {
+export function createAuthServer({ store, issuer, redirectUris = [], now = Date.now }) {
 	const mcpUrl = `${issuer}/mcp`
 	const keys = keysOf(store)
 	const adapter = sqliteAdapter(store.db, now)
@@ -223,11 +224,11 @@ export function createAuthServer({ store, issuer, redirectHosts = [], now = Date
 		const redirect = String(params.redirect_uri ?? '')
 		const clientName = client?.clientName || 'An unnamed app'
 		const where = URL.parse(redirect)
-		if (!redirectAllowed(redirect, redirectHosts)) {
+		if (!redirectAllowed(redirect, redirectUris)) {
 			if (form) return deny('this server does not send sign-ins to that address')
 			return page(
 				'This app can’t be connected',
-				`<p>${esc(clientName)} asked to receive your sign-in at <code>${esc(where?.origin ?? redirect)}</code>. This server only sends sign-ins back to your own computer${redirectHosts.length ? ` or to ${redirectHosts.map((h) => `<code>${esc(h)}</code>`).join(', ')}` : ''}.</p>
+				`<p>${esc(clientName)} asked to receive your sign-in at <code>${esc(redirect)}</code>. This server only sends sign-ins back to your own computer${redirectUris.length ? ` or to ${redirectUris.map((h) => `<code>${esc(h)}</code>`).join(', ')}` : ''}.</p>
 				<form method="post"><button name="decision" value="deny">Close</button></form>`,
 				400
 			)

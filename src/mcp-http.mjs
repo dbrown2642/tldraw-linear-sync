@@ -9,22 +9,23 @@ import { requireBearerAuth } from '@modelcontextprotocol/server'
 import { SCOPE, createAuthServer } from './mcp-auth.mjs'
 import { createMcp } from './mcp.mjs'
 
+// Per address, so nobody can use up everyone's allowance.
 const REGISTRATIONS_PER_HOUR = 30
 
 export const isAgentPath = (path) =>
 	path === '/mcp' || path.startsWith('/oauth/') || path.startsWith('/.well-known/oauth-') || path === '/.well-known/openid-configuration'
 
 /**
- * @param {{ bridge: import('./bridge.mjs').Bridge, redirectHosts?: string[], exportBoard?: any,
+ * @param {{ bridge: import('./bridge.mjs').Bridge, redirectUris?: string[], exportBoard?: any,
  *   readBody: (req: import('node:http').IncomingMessage) => Promise<string> }} options
  */
-export function agentRoutes({ bridge, redirectHosts = [], exportBoard = undefined, readBody }) {
+export function agentRoutes({ bridge, redirectUris = [], exportBoard = undefined, readBody }) {
 	/** @type {null | { auth: ReturnType<typeof createAuthServer>, handler: any, gate: (r: Request) => Promise<any> }} */
 	let parts = null
 	// The public origin is known once the bridge has reached tldraw office.
 	const ready = () => {
 		if (parts || !bridge.origin) return parts
-		const auth = createAuthServer({ store: bridge.store, issuer: bridge.origin, redirectHosts })
+		const auth = createAuthServer({ store: bridge.store, issuer: bridge.origin, redirectUris })
 		const { handler } = createMcp({ office: bridge.office, bridge, publicOrigin: () => bridge.origin, exportBoard })
 		const gate = requireBearerAuth({
 			verifier: { verifyAccessToken: auth.verifyAccessToken },
@@ -35,7 +36,8 @@ export function agentRoutes({ bridge, redirectHosts = [], exportBoard = undefine
 		parts = { auth, handler, gate }
 		return parts
 	}
-	const registrations = []
+	/** @type {Map<string, number[]>} registration times per client address, last hour */
+	const registrations = new Map()
 
 	/**
 	 * Answers agent paths; false for anything else.
@@ -68,7 +70,7 @@ export function agentRoutes({ bridge, redirectHosts = [], exportBoard = undefine
 				return true
 			}
 			const headers = new Headers()
-			for (const [k, v] of Object.entries(req.headers)) if (typeof v === 'string' && !k.startsWith('x-bridge') && k !== 'x-office-person' && k !== 'host') headers.set(k, v)
+			for (const [k, v] of Object.entries(req.headers)) if (typeof v === 'string' && !k.startsWith('x-bridge') && k !== 'x-office-person' && k !== 'x-agent-ip' && k !== 'host') headers.set(k, v)
 			const body = ['GET', 'HEAD', 'DELETE'].includes(req.method ?? 'GET') ? undefined : await readBody(req)
 			const request = new Request(`${bridge.origin}/mcp${url.search}`, { method: req.method, headers, body })
 			const auth = await p.gate(request)
@@ -93,12 +95,18 @@ export function agentRoutes({ bridge, redirectHosts = [], exportBoard = undefine
 
 		if (url.pathname === '/oauth/register' && req.method === 'POST') {
 			const hourAgo = Date.now() - 3600_000
-			while (registrations.length && registrations[0] < hourAgo) registrations.shift()
-			if (registrations.length >= REGISTRATIONS_PER_HOUR) {
+			for (const [ip, times] of registrations) {
+				while (times.length && times[0] < hourAgo) times.shift()
+				if (!times.length) registrations.delete(ip)
+			}
+			const ip = String(req.headers['x-agent-ip'] ?? req.socket.remoteAddress ?? '')
+			const times = registrations.get(ip) ?? []
+			if (times.length >= REGISTRATIONS_PER_HOUR) {
 				send(429, JSON.stringify({ error: 'temporarily_unavailable', error_description: 'too many registrations; try again later' }))
 				return true
 			}
-			registrations.push(Date.now())
+			times.push(Date.now())
+			registrations.set(ip, times)
 		}
 		await p.auth.callback(req, res)
 		return true

@@ -61,6 +61,7 @@ async function connect(b, { clientId, redirect = REDIRECT, approve = true, origi
 		}
 		if ((res.headers.get('content-type') ?? '').includes('text/html')) {
 			consentHtml = await res.text()
+			if (consentHtml.includes('name="decision"')) framing ??= { xfo: res.headers.get('x-frame-options'), csp: res.headers.get('content-security-policy') }
 			if (res.status !== 200) return { error: `refused with HTTP ${res.status}`, consentHtml }
 			const action = res.url || null
 			if (!consentHtml.includes('name="decision"')) return { error: 'no consent form', consentHtml }
@@ -71,6 +72,9 @@ async function connect(b, { clientId, redirect = REDIRECT, approve = true, origi
 	}
 	return { error: 'too many redirects' }
 }
+
+/** Framing headers on the first consent page seen. */
+let framing = null
 
 /** A minimal MCP client (2025-era stateless JSON over HTTP, as most clients speak today). */
 function mcp(accessToken) {
@@ -128,6 +132,8 @@ check(aliceConn.consentHtml?.includes('http://127.0.0.1:53682'), 'the consent pa
 const at = aliceConn.tokens
 check(Boolean(at?.access_token && at.refresh_token) && at.token_type?.toLowerCase() === 'bearer', 'approving gives an access token and a refresh token', at ?? aliceConn)
 
+check(framing?.xfo === 'DENY' && framing.csp === "frame-ancestors 'none'", 'other sites can’t frame the consent page', framing)
+
 // Consent posted from another site is refused.
 {
 	const b = browser()
@@ -145,6 +151,17 @@ check(Boolean(at?.access_token && at.refresh_token) && at.token_type?.toLowerCas
 		const r = await connect(b, { clientId: evil.client_id, redirect: 'https://evil.example/cb' })
 		check(!r.tokens && Boolean(r.consentHtml?.includes('can’t be connected')), 'a client sending sign-ins to an unknown website is refused', r)
 	} else check(true, 'a client sending sign-ins to an unknown website is refused (at registration)')
+}
+
+// Another page on an allowed site (Claude's) is refused: only the exact callback address is allowed.
+{
+	const odd = await (await fetch(as.registration_endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ client_name: 'Odd', redirect_uris: ['https://claude.ai/some/page'], grant_types: ['authorization_code'], response_types: ['code'], token_endpoint_auth_method: 'none' }) })).json()
+	if (odd.client_id) {
+		const b = browser()
+		await signInDev(b, 'alice@example.test')
+		const r = await connect(b, { clientId: odd.client_id, redirect: 'https://claude.ai/some/page' })
+		check(!r.tokens && Boolean(r.consentHtml?.includes('can’t be connected')), 'a client sending sign-ins to another page on claude.ai is refused', r)
+	} else check(true, 'a client sending sign-ins to another page on claude.ai is refused (at registration)')
 }
 
 const a = mcp(at.access_token)

@@ -72,7 +72,7 @@ Board edits made after the backup are lost. Comments made after the backup are s
 
 ## Agents (MCP)
 
-- **An agent can't connect.** The consent page names the reason. "This app can't be connected" means the client wants the sign-in sent to a website not in `MCP_REDIRECT_HOSTS`. Errors appear in the bridge log as `Agent request … failed`.
+- **An agent can't connect.** The consent page names the reason. "This app can't be connected" means the client wants the sign-in sent to a web address not in `MCP_REDIRECT_URIS`; the page names the address. Add it there and re-run `deploy/setup.sh`. Errors appear in the bridge log as `Agent request … failed`.
 - **Cut off an agent.** The person clicks **Disconnect** under Agents on `/linear`. That deletes its grant and every token from it at once. Reusing an old refresh token also ends the whole connection automatically.
 - **`export_board` fails with "the browser didn't start".** Re-run `deploy/setup.sh`; it installs Chromium into `/opt/tldraw-browsers`.
 - **The sign-in server's data** (registered clients, grants, tokens) is in the bridge database's `oauth` table and is backed up with it. Its signing keys are the `mcp_oauth_keys` setting; deleting it signs every agent out.

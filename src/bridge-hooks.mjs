@@ -36,6 +36,22 @@ async function readLimited(request, limit) {
 }
 
 const isLocal = (ip) => ip === '127.0.0.1' || ip === '::1' || ip.startsWith('::ffff:127.')
+
+/** The bridge's pages have buttons (approve an agent, disconnect): no other site may frame them. */
+function noFraming(headers) {
+	if (!headers.get('content-type')?.startsWith('text/html')) return headers
+	headers.set('x-frame-options', 'DENY')
+	headers.set('content-security-policy', "frame-ancestors 'none'")
+	return headers
+}
+
+/** The query string without a session token (`?token=`), which the bridge must never see. */
+function withoutToken(url) {
+	const search = new URLSearchParams(url.search)
+	search.delete('token')
+	const qs = search.toString()
+	return qs ? `?${qs}` : ''
+}
 const CONNECTION_LOG_MS = 10 * 60 * 1000
 
 export function bridgeHooks({
@@ -97,10 +113,6 @@ export function bridgeHooks({
 	}
 
 	async function proxyToBridge(request, url, person, path = url.pathname) {
-		// Never pass session tokens on: drop `?token=` from what the bridge sees.
-		const search = new URLSearchParams(url.search)
-		search.delete('token')
-		const qs = search.toString()
 		const admin = person ? isAdmin(person.id) : { any: false, me: false }
 		const headers = new Headers({ 'x-bridge-secret': secret ?? '' })
 		if (person) headers.set('x-office-person', JSON.stringify({ ...person, admin: admin.me, adminsExist: admin.any }))
@@ -109,7 +121,7 @@ export function bridgeHooks({
 			if (v) headers.set(h, v)
 		}
 		try {
-			const res = await fetch(bridgeUrl + path + (qs ? `?${qs}` : ''), {
+			const res = await fetch(bridgeUrl + path + withoutToken(url), {
 				method: request.method,
 				headers,
 				body: ['GET', 'HEAD'].includes(request.method) ? undefined : await readLimited(request, MAX_BODY_BYTES),
@@ -118,7 +130,7 @@ export function bridgeHooks({
 			})
 			const out = new Headers(res.headers)
 			for (const h of ['content-length', 'transfer-encoding', 'connection', 'keep-alive']) out.delete(h)
-			return new Response(res.body, { status: res.status, headers: out })
+			return new Response(res.body, { status: res.status, headers: noFraming(out) })
 		} catch (e) {
 			if (e instanceof TooLarge) return new Response('Request body too large.', { status: 413 })
 			return new Response('Linear sync is unavailable: the bridge process is not running.', {
@@ -132,7 +144,7 @@ export function bridgeHooks({
 	 * Forward an agent request (MCP and its sign-in server) to the bridge with its headers, minus
 	 * the tldraw session cookie and anything only the bridge may set.
 	 */
-	async function proxyAgent(request, url, person) {
+	async function proxyAgent(request, url, person, ip) {
 		const headers = new Headers()
 		for (const [k, v] of request.headers) {
 			if (['host', 'connection', 'content-length', 'transfer-encoding', 'x-office-person', 'x-bridge-as'].includes(k) || k.startsWith('x-forwarded-') || k === 'x-bridge-secret') continue
@@ -146,12 +158,16 @@ export function bridgeHooks({
 		headers.set('x-bridge-secret', secret ?? '')
 		headers.set('x-forwarded-host', url.host)
 		headers.set('x-forwarded-proto', url.protocol.slice(0, -1))
+		// Who is asking, for per-address limits. Behind a local reverse proxy (Caddy) that's the
+		// address it reports; Caddy replaces any X-Forwarded-For a client sends.
+		const forwarded = request.headers.get('x-forwarded-for')?.split(',').pop()?.trim()
+		headers.set('x-agent-ip', (isLocal(ip) && forwarded) || ip)
 		if (person) {
 			const admin = isAdmin(person.id)
 			headers.set('x-office-person', JSON.stringify({ ...person, admin: admin.me, adminsExist: admin.any }))
 		}
 		try {
-			const res = await fetch(bridgeUrl + url.pathname + url.search, {
+			const res = await fetch(bridgeUrl + url.pathname + withoutToken(url), {
 				method: request.method,
 				headers,
 				body: ['GET', 'HEAD'].includes(request.method) ? undefined : await readLimited(request, MAX_BODY_BYTES),
@@ -161,7 +177,7 @@ export function bridgeHooks({
 			const out = new Headers()
 			for (const [k, v] of res.headers) if (!['content-length', 'transfer-encoding', 'connection', 'keep-alive', 'set-cookie'].includes(k)) out.set(k, v)
 			for (const c of res.headers.getSetCookie()) out.append('set-cookie', c)
-			return new Response(res.body, { status: res.status, headers: out })
+			return new Response(res.body, { status: res.status, headers: noFraming(out) })
 		} catch (e) {
 			if (e instanceof TooLarge) return new Response('Request body too large.', { status: 413 })
 			return Response.json({ error: 'temporarily_unavailable', error_description: 'the bridge process is not running' }, { status: 503 })
@@ -230,13 +246,13 @@ export function bridgeHooks({
 			// Agents (MCP) and the sign-in server for them. Public; the bridge checks tokens. The consent
 			// page needs a signed-in person, and its form must come from this site.
 			if (url.pathname === '/mcp' || url.pathname.startsWith('/oauth/') || url.pathname.startsWith('/.well-known/oauth-') || url.pathname === '/.well-known/openid-configuration') {
-				if (!url.pathname.startsWith('/oauth/interaction/')) return proxyAgent(request, url, null)
+				if (!url.pathname.startsWith('/oauth/interaction/')) return proxyAgent(request, url, null, ip)
 				const person = personOf(request, url)
 				if (!person) return Response.redirect(`${url.origin}${signInPath}?returnTo=${encodeURIComponent(url.pathname)}`, 302)
 				if (!['GET', 'HEAD'].includes(request.method) && request.headers.get('origin') !== url.origin) {
 					return new Response('Forbidden: cross-origin request.', { status: 403 })
 				}
-				return proxyAgent(request, url, person)
+				return proxyAgent(request, url, person, ip)
 			}
 			// Public, for Linear: webhook deliveries. The bridge checks their signature.
 			if (url.pathname === '/linear/webhook' && request.method === 'POST') return proxyToBridge(request, url, null, '/webhook')
