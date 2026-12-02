@@ -2,7 +2,7 @@
 
 Copies comment threads between [tldraw office](https://office.tldraw.com) boards and Linear issues, in both directions. Also serves an MCP endpoint, so coding agents can read boards without the tldraw office app (see [Agents](#agents-mcp)).
 
-tldraw office is tldraw's whiteboard app, with a server you host yourself. This project runs beside that server and plugs into its sign-in module. It includes a sign-in module for Linear accounts. The tldraw office server isn't included: `npm run fetch-office` downloads the pinned build from tldraw's releases, and running it needs a license key from tldraw. This project isn't affiliated with or endorsed by tldraw.
+tldraw office is tldraw's whiteboard app, with a server you host yourself. This project runs beside that server and hooks into its sign-in module; it includes one for Linear accounts (Sign in with Linear). The tldraw office server isn't included: `npm run fetch-office` downloads the pinned build from tldraw's releases. It is tldraw's software, under [tldraw's terms](https://office.tldraw.com/docs/license.md). This project isn't affiliated with or endorsed by tldraw.
 
 ## Behavior
 
@@ -29,7 +29,7 @@ tldraw office is tldraw's whiteboard app, with a server you host yourself. This 
 
 ## Comment authors
 
-tldraw office doesn't verify who wrote a comment. Each comment carries an id that the browser or app picks for itself, and the server stores it unchecked. The bridge matches these ids to people: the page shown after signing in with Linear reports the browser's id, and for the desktop app the bridge goes by which signed-in person connected just before the id appeared. A comment from a matched id is posted from that person's own Linear account, and their reactions are added as them.
+tldraw office doesn't verify who wrote a comment. Each comment carries an id that the browser or app picks for itself, and the server stores it unchecked. The bridge matches these ids to people: the page shown after signing in with Linear reports the browser's id, and for the desktop app the bridge goes by which signed-in person connected just before the id appeared. A comment from a matched id is posted from that person's own Linear account, if they allowed it when signing in, and their reactions are added as them.
 
 So anyone who can comment on a board can post from a colleague's Linear account. They copy the colleague's id, which everyone on the board can see, into their own browser. Only signed-in people who can open the board can do this; on the included setup, that means members of your Linear workspace (not guests). Run the bridge only where everyone who signs in is trusted that far, such as a single team's workspace.
 
@@ -61,7 +61,7 @@ Shapes are read-only. People see and disconnect their agents under **Agents** on
 
 How it works:
 - **Sign-in:** [oidc-provider](https://github.com/panva/node-oidc-provider) (OAuth 2.1: PKCE, Client ID Metadata Documents and Dynamic Client Registration, resource-bound tokens, refresh-token rotation), stored in the bridge database. Consent requires a tldraw office sign-in. Codes go only to loopback addresses, an app's private URL scheme, or the exact addresses in `MCP_REDIRECT_URIS` (default: Claude's callback on claude.ai and claude.com).
-- **MCP:** the official SDK (`@modelcontextprotocol/server`), stateless JSON over HTTP; 2025-era clients are served too.
+- **MCP:** the official SDK (`@modelcontextprotocol/server`), stateless JSON over HTTP; clients on older protocol versions are served too.
 - **Acting as the person:** the bridge calls tldraw office with its secret and `x-bridge-as: {"id": "<sign-in id>"}`; the sign-in module (`getUser`) answers with that person, under the name tldraw office already has for them. Only people of the configured sign-in provider who have signed in before can be named. The sign-in module recognizes the bridge by `BRIDGE_SECRET`. It also requires a local address, but behind a reverse proxy on the same machine every request is local, so the secret is the real protection: keep it out of logs and shared files.
 
 ## Running locally
@@ -70,22 +70,31 @@ Requires Node.js 22.13+ (`mise install`).
 
 ```sh
 npm install
+npx playwright install chromium  # for board exports and the end-to-end tests
 npm run fetch-office  # pinned tldraw office build, checksum-verified
-npm start             # real Linear (API key), development sign-in: http://localhost:3333/linear
+npm start             # real Linear: http://localhost:3333/linear, pick a test person, paste a Linear personal API key
 npm run start:mock    # fake Linear, API key, development sign-in (separate data)
 npm run start:oauth   # fake Linear, production setup: Sign in with Linear, app, webhook (separate data)
 ```
+
+The first start creates `.env` with a random `BRIDGE_SECRET`. `.env.example` lists the other settings.
 
 ## Tests
 
 ```sh
 npm run check            # type check; unit, fault and scenario tests; Linear schema validation
-npm run test:e2e         # browser end-to-end; requires `npm run start:mock`
-npm run test:e2e:oauth   # production path end-to-end; requires `npm run start:oauth`
-npm run test:e2e:mcp     # MCP: sign-in, tools, privacy between people, tokens; requires `npm run start:mock`
 ```
 
-CI (`.github/workflows/ci.yml`) runs all of these on every push and daily. It also runs `deploy/setup.sh` on a fresh Ubuntu 24.04 machine.
+The end-to-end tests need a running stack (in another terminal) and `.env` loaded: `set -a; . ./.env; set +a`.
+
+```sh
+npm run test:e2e         # browser end-to-end; requires `npm run start:mock`
+npm run test:e2e:mcp     # MCP: sign-in, tools, privacy between people, tokens; requires `npm run start:mock`
+npm run test:e2e:oauth   # production path end-to-end; requires `npm run start:oauth`
+npm run test:e2e:names   # names two people see on each other's comments; requires `npm run start:oauth`
+```
+
+Screenshots go to `captures/shots/`. CI (`.github/workflows/ci.yml`) runs all but `test:e2e:names` on every push and daily. It also runs `deploy/setup.sh` on a fresh Ubuntu 24.04 machine.
 
 ## Structure
 
@@ -95,7 +104,7 @@ CI (`.github/workflows/ci.yml`) runs all of these on every push and daily. It al
 | `src/sync-client.mjs` | tldraw live-sync client (protocol v8), written from the wire format; uses no tldraw packages. |
 | `src/linear.mjs`, `src/linear-oauth.mjs` | Linear GraphQL client; OAuth with PKCE and token refresh. |
 | `src/store.mjs` | The bridge's SQLite state, with versioned migrations. |
-| `src/web.mjs` | `/linear` status page, `/health`, `/webhook`. |
+| `src/web.mjs` | The bridge's web server: the `/linear` status page, the health check and Linear's webhook (public at `/linear/health` and `/linear/webhook`). |
 | `src/mcp.mjs`, `src/mcp-auth.mjs`, `src/mcp-http.mjs`, `src/export.mjs` | MCP tools, the OAuth server for MCP clients, their HTTP routes, board export. |
 | `src/bridge-hooks.mjs`, `src/linear-signin.mjs` | Run inside tldraw office's sign-in module: bridge identity (and acting as a person for MCP), connection log, `/linear` and MCP proxy, Sign in with Linear. |
 | `deploy/` | Server setup script, systemd units, backup, production sign-in module. |

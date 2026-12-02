@@ -1,12 +1,13 @@
 // Sign in to tldraw office with Linear (OAuth, actor=user). Only members of one Linear workspace
-// are admitted. With `onTokens`, sign-in also asks permission to act as the person (post their comments, add
-// and remove their reactions), and
-// hands their tokens to `onTokens` (the bridge keeps them; this process doesn't). People are identified as provider "linear" + their email, so
-// switching to another sign-in method later makes everyone a new person in tldraw office.
+// (LINEAR_WORKSPACE) are admitted. With `onTokens`, sign-in also asks permission to act as the
+// person (post their comments, add and remove their reactions) and hands their tokens to
+// `onTokens`; the bridge keeps them, this process doesn't. People are identified as provider
+// "linear" + their email, so switching to another sign-in method later makes everyone a new person
+// in tldraw office.
 //
 // Used by deploy/auth.mjs:
-//   const signin = linearSignIn({ workspace: 'acme' })
-//   export default { signInPath: '/login', middleware: (ctx) => signin.middleware(ctx), ... }
+//   const signin = linearSignIn({ onTokens: (person, tokens) => …, deviceReportPath: '/linear/device' })
+//   export default { signInPath: signin.signInPath, middleware: (ctx) => signin.middleware(ctx), ... }
 import { PendingAuth, authorizeUrl, exchangeCode, oauthConfig } from './linear-oauth.mjs'
 
 const CALLBACK = '/login/callback'

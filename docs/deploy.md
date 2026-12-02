@@ -22,7 +22,7 @@ Create it at <https://linear.app/settings/api/applications/new>. This may requir
 | Callback URLs | `https://office.example.com/login/callback` and `https://office.example.com/linear/oauth/callback` |
 | Webhooks | Enabled. URL `https://office.example.com/linear/webhook`. Events: **Comments**, **Emoji reactions**, **Issues**, **Issue attachments**, and **OAuth authorization events**. |
 
-Comments brings replies made in Linear to the board within seconds, and Emoji reactions their reactions; without it, reactions take up to 2 minutes. Issues and Issue attachments let a pasted board link take effect within seconds; without them it takes up to a minute. OAuth authorization events report the app being uninstalled.
+With the Comments event, replies made in Linear reach the board within seconds (otherwise within 20 seconds). With Emoji reactions, reactions do too (otherwise within 2 minutes). With Issues and Issue attachments, a pasted board link takes effect within seconds (otherwise within a minute). OAuth authorization events report the app being uninstalled.
 
 Record the **client ID**, **client secret**, and **webhook signing secret**.
 

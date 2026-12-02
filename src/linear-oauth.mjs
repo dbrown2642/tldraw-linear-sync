@@ -1,5 +1,5 @@
 // Linear OAuth 2.0 (authorization code + PKCE), per https://linear.app/developers/oauth-2-0-authentication.
-// Used twice: signing people in to tldraw office (actor=user, scope read), and connecting the
+// Used twice: signing people in to tldraw office (actor=user; scope read, or read,write when the bridge keeps their tokens), and connecting the
 // bridge (actor=app, so comments appear as "<name> (via <app>)").
 import { createHash, randomBytes } from 'node:crypto'
 

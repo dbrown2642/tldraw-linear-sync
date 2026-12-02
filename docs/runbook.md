@@ -14,7 +14,7 @@ Operating tldraw office and the Linear bridge. Installation: [deploy.md](deploy.
   - a comment moved to Failed in the last 24 hours.
 - **`/linear` status page.** "Health" shows "OK", or the problems in detail. It also shows the time of the last delivery in each direction.
 - **GitHub checks.**
-  - On every push, and daily, CI runs the tests, validates the Linear queries against Linear's current schema, and reports a newer tldraw office release.
+  - On every push, and daily, CI runs the tests and validates the Linear queries against Linear's current schema. If the repository variable `WATCH_TLDRAW_RELEASES` is `true`, the daily run also fails when a newer tldraw office release is out.
   - GitHub emails the repository owner when a run fails.
   - GitHub disables scheduled runs after 60 days without commits, and emails a warning first.
 - **Self-restart.** The bridge exits after an unexpected error, or when a job has run for 5 minutes. systemd restarts it within 2 seconds.
@@ -72,7 +72,7 @@ Board edits made after the backup are lost. Comments made after the backup are s
 
 ## Agents (MCP)
 
-- **An agent can't connect.** The consent page names the reason. "This app can't be connected" means the client wants the sign-in sent to a web address not in `MCP_REDIRECT_URIS`; the page names the address. Add it there and re-run `deploy/setup.sh`. Errors appear in the bridge log as `Agent request … failed`.
+- **An agent can't connect.** The consent page names the reason. "This app can't be connected" means the client wants the sign-in sent to a web address not in `MCP_REDIRECT_URIS`; the page names the address. Add it to `MCP_REDIRECT_URIS` in `/etc/tldraw-office.env` (comma-separated), then run `sudo deploy/setup.sh` again. Errors appear in the bridge log as `Agent request … failed`.
 - **Cut off an agent.** The person clicks **Disconnect** under Agents on `/linear`. That deletes its grant and every token from it at once. Reusing an old refresh token also ends the whole connection automatically.
 - **`export_board` fails with "the browser didn't start".** Re-run `deploy/setup.sh`; it installs Chromium into `/opt/tldraw-browsers`.
 - **The sign-in server's data** (registered clients, grants, tokens) is in the bridge database's `oauth` table and is backed up with it. Its signing keys are the `mcp_oauth_keys` setting; deleting it signs every agent out.
@@ -83,7 +83,7 @@ Board edits made after the backup are lost. Comments made after the backup are s
 - Removing a board's link from an issue does not unlink the board. Paste the link into another issue, or put an issue identifier in the board name.
 - A board copied with its record ids intact (for example exported and imported again) is treated as the original.
 - After a restore, a link in an issue description counts as pasted at restore time, so it can take precedence over a link pasted in a comment more recently.
-- Linear allows 2,500 requests per hour per person for API keys, and 5,000 for an app. The bridge uses about 250 per hour (comments every 20 s, board links every minute, people every 10 minutes). With the webhook configured, it uses about 100 per hour, plus one request per new comment on a synced issue and one per delivery that contains a board link. When fewer than a quarter remain, the board-link and people checks pause; comment checks and sending continue.
+- Linear allows 2,500 requests per hour per person for API keys, and 5,000 for an app. The bridge uses about 280 per hour (comments every 20 s, board links every minute, reactions every 2 minutes, people every 10 minutes). With the webhook configured, it uses about 100 per hour, plus one request per new comment on a synced issue and one per delivery that contains a board link. When fewer than a quarter remain, the board-link and people checks pause; comment checks and sending continue.
 - `read_board` and `comment` load the whole board over live sync for each call; on very large boards that takes a few seconds. `export_board` loads tldraw office's web app in a headless browser (about 300 MB while it runs, one export at a time).
 - An agent's comment shows as "<agent> (<person>'s agent)" when the bridge knows one of the person's browsers, else "<agent> for <person> (agent)". In Linear it is posted by the app under that name.
 - Rich text is converted between tldraw and Markdown for paragraphs, line breaks, lists, bold, italic, code, links and mentions. Other formatting is sent as plain text.

@@ -76,7 +76,7 @@ async function connect(b, { clientId, redirect = REDIRECT, approve = true, origi
 /** Framing headers on the first consent page seen. */
 let framing = null
 
-/** A minimal MCP client (2025-era stateless JSON over HTTP, as most clients speak today). */
+/** A minimal MCP client (stateless JSON over HTTP, as most clients speak today). */
 function mcp(accessToken) {
 	let id = 0
 	const call = async (method, params = {}) => {
@@ -166,7 +166,7 @@ check(framing?.xfo === 'DENY' && framing.csp === "frame-ancestors 'none'", 'othe
 
 const a = mcp(at.access_token)
 const init = await a.call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'e2e', version: '1' } })
-check(init.status === 200 && init.body?.result?.serverInfo?.name === 'tldraw-office', 'initialize (2025-era client) works', init)
+check(init.status === 200 && init.body?.result?.serverInfo?.name === 'tldraw-office', 'initialize (older protocol version) works', init)
 const tools = (await a.call('tools/list')).body?.result?.tools?.map((t) => t.name) ?? []
 check(['list_boards', 'create_board', 'read_board', 'comment'].every((t) => tools.includes(t)), 'tools are listed', tools)
 

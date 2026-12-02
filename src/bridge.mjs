@@ -14,7 +14,8 @@ import { SyncClient } from './sync-client.mjs'
 
 // Linear allows 2,500 requests an hour per person for API keys (shared with everything else using
 // that person's account) and 5,000 for an app. Polling costs ~180 (comments, every 20 s) + ~60
-// (links, every minute) + ~6 (people) an hour; with the webhook, comments are polled every 2 min.
+// (links, every minute) + ~30 (reactions) + ~6 (people) an hour; with the webhook, comments are
+// polled every 2 min and reactions every 15.
 const EVERY = { boards: 5_000, linear: 20_000, links: 60_000, drain: 2_000, users: 10 * 60_000, reactions: 60_000 }
 // Reactions: re-read those on comments from the last 30 days, every 2 minutes, or every 15 with the
 // webhook (which delivers them at once).
