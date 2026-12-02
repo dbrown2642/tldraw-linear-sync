@@ -1,12 +1,16 @@
 # Deploying
 
-One server runs tldraw office, the bridge, and Caddy (HTTPS). People sign in with Linear. The examples use `office.example.com` and Linear workspace `example`; substitute your own.
+One server runs tldraw office, the bridge, and Caddy (HTTPS). People sign in with Linear. The examples use `office.example.com` and the Linear workspace `example`. Substitute your own.
 
 ## 1. Server
 
 A server running **Ubuntu 24.04 LTS** with 2 GB of memory and a fixed public IP address. Its firewall allows TCP 22, 80 and 443 only. Turn on your provider's automatic snapshots if it has them.
 
-On Amazon Lightsail, for example: a Linux/Unix instance on the 2 GB plan in the region closest to the team, then **Networking → Attach static IP**, the **IPv4 firewall** rules above, and **Snapshots → Enable automatic snapshots**.
+For example, on Amazon Lightsail:
+1. Create a Linux/Unix instance on the 2 GB plan, in the region closest to the team.
+2. **Networking → Attach static IP.**
+3. **Networking → IPv4 firewall:** allow TCP 22, 80 and 443 only.
+4. **Snapshots → Enable automatic snapshots.**
 
 ## 2. DNS
 
@@ -18,7 +22,7 @@ Create it at <https://linear.app/settings/api/applications/new>. This may requir
 
 | Field | Value |
 |---|---|
-| Name | `tldraw office` (shown in Linear as "<i>author</i> (via tldraw office)") |
+| Name | `tldraw office`. Linear shows app posts as "<i>author</i> (via tldraw office)". |
 | Callback URLs | `https://office.example.com/login/callback` and `https://office.example.com/linear/oauth/callback` |
 | Webhooks | Enabled. URL `https://office.example.com/linear/webhook`. Events: **Comments**, **Emoji reactions**, **Issues**, **Issue attachments**, and **OAuth authorization events**. |
 
@@ -26,11 +30,17 @@ With the Comments event, replies made in Linear reach the board within seconds (
 
 Record the **client ID**, **client secret**, and **webhook signing secret**.
 
-The first callback URL is for signing in to tldraw office. The second is for connecting the bridge. The bridge requests the scopes `read`, `comments:create` and `issues:create`. Sign-in requests `read` and `write`: each person's comments and reactions are then posted by their own Linear account. Linear has no narrower scope for reactions; `write` lets the token change anything the person can change in Linear. The bridge stores each person's Linear tokens in its database (`/var/lib/tldraw-linear-bridge`, readable only by the bridge's user); tldraw office does not keep them.
+The first callback URL is for signing in to tldraw office. The second is for connecting the bridge.
+
+Scopes:
+- The bridge requests `read`, `comments:create` and `issues:create`.
+- Sign-in requests `read` and `write`. The bridge then posts each person's comments and reactions from their own Linear account.
+
+Linear has no narrower scope for reactions. A `write` token can change anything the person can change in Linear. The bridge stores each person's Linear tokens in its database, in `/var/lib/tldraw-linear-bridge`. Only the bridge's system user can read that folder. tldraw office doesn't keep the tokens.
 
 ## 4. Install
 
-Copy the committed code to the server (not the working folder: it can contain local data and keys), then run the setup script. From your clone of this repository:
+Copy the committed code to the server, then run the setup script. Don't copy your working folder, which can contain local data and keys. From your clone of this repository:
 
 ```sh
 git archive --format=tar.gz -o ../tldraw-linear-sync.tar.gz HEAD
@@ -44,9 +54,11 @@ mkdir -p tldraw-linear-sync && tar -xzf tldraw-linear-sync.tar.gz -C tldraw-line
      ADMIN_EMAILS=you@example.com deploy/setup.sh
 ```
 
-`LINEAR_WORKSPACE` is the part after `linear.app/` in your workspace's URL. Only members of that workspace can sign in; Linear guest accounts cannot. `ADMIN_EMAILS` (required) become tldraw office admins: they own every board, and only they can change the Linear connection.
+`LINEAR_WORKSPACE` is the part after `linear.app/` in your workspace's URL. Only members of that workspace can sign in. Linear guest accounts can't.
 
-The script installs Node.js 22 and Caddy, the pinned tldraw office build, the bridge, systemd services, and a nightly backup. It ends by checking that each part is running. Run it again to upgrade; data and settings are kept.
+`ADMIN_EMAILS` is required. These people become tldraw office admins. They own every board, and only they can change the Linear connection.
+
+The script installs Node.js 22 and Caddy, the pinned tldraw office build, the bridge, systemd services, and a nightly backup. It ends by checking that each part is running. Run it again to upgrade. It keeps data and settings.
 
 ## 5. Connect Linear
 
@@ -62,11 +74,20 @@ Health shows "OK" within a minute.
 
 ## 7. People
 
-People open `https://office.example.com` in a browser, or in the desktop app choose **Join server** and enter the same address. They sign in with Linear. In tldraw office they appear under their Linear username, as on their Linear comments; signing in sets the browser's display name to it.
+People open `https://office.example.com` in a browser. In the desktop app, they choose **Join server** and enter the same address. They sign in with Linear.
+
+In tldraw office, people appear under their Linear username, as on their Linear comments. Signing in sets the browser's display name to it.
 
 ## 8. Agents (MCP)
 
-Nothing to set up: `https://office.example.com/mcp` works once the server is installed. `/linear` shows each person the command to connect Claude Code. Sign-in codes are sent only to the person's own machine, an app's private URL scheme, or the exact addresses in `MCP_REDIRECT_URIS` in `/etc/tldraw-office.env` (default `https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback`, for Claude's web and desktop connectors).
+Nothing to set up. `https://office.example.com/mcp` works once the server is installed. `/linear` shows each person the command to connect Claude Code.
+
+Sign-in codes go only to these places:
+- the person's own machine
+- an app's private URL scheme
+- the exact addresses in `MCP_REDIRECT_URIS` in `/etc/tldraw-office.env`
+
+The default for `MCP_REDIRECT_URIS` is Claude's callback for its web and desktop connectors: `https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback`.
 
 ## Locations on the server
 
@@ -74,7 +95,7 @@ Nothing to set up: `https://office.example.com/mcp` works once the server is ins
 |---|---|
 | Code, pinned tldraw office build | `/opt/tldraw-linear-bridge` |
 | Headless Chromium for board exports | `/opt/tldraw-browsers` |
-| Settings and secrets | `/etc/tldraw-office.env` (readable by root and the `tldraw` group) |
+| Settings and secrets | `/etc/tldraw-office.env`. Readable by root and the `tldraw` group. |
 | tldraw office data | `/var/lib/tldraw-office` |
 | Bridge data (includes Linear credentials) | `/var/lib/tldraw-linear-bridge` |
 | Nightly backups, 14 kept | `/var/backups/tldraw` |
