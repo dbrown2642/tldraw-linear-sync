@@ -81,13 +81,14 @@ Board edits made after the backup are lost. Comments made after the backup are s
 
 ## Known limitations
 
-- tldraw office doesn't verify who wrote a comment. A signed-in person can post from a colleague's Linear account by copying the colleague's device ID. See [Comment authors](../README.md#comment-authors).
+- tldraw office doesn't verify who wrote a comment. A signed-in person can post from a colleague's Linear account by copying the colleague's device ID. See [Limitations](../README.md#limitations).
+- An invite-only board links only through a link pasted by someone who can open it. Linear doesn't report who edits a description, so for these boards a link in a description doesn't count. Paste it in a comment or the issue's links, or put the issue identifier in the board name.
 - Removing a board's link from an issue does not unlink the board. Paste the link into another issue, or put an issue identifier in the board name.
 - A board copied with its record IDs intact counts as the original. Exporting and importing a board does this.
 - After a restore, a link in an issue description counts as pasted at restore time. It can then take precedence over a link pasted in a comment more recently.
 - Linear allows 2,500 requests per hour per person for API keys, and 5,000 for an app. Without the webhook, the bridge uses about 280 per hour. It checks comments every 20 seconds, board links every minute, reactions every 2 minutes, and people every 10 minutes. With the webhook, it uses about 100 per hour. Each new comment on a synced issue adds one request, and so does each delivery that contains a board link.
 - When fewer than a quarter of Linear's requests remain, the board-link and people checks pause. Comment checks and sending continue.
 - `read_board` and `comment` load the whole board over live sync for each call. On very large boards that takes a few seconds.
-- `export_board` loads tldraw office's web app in a headless browser. It uses about 300 MB while it runs, and runs one export at a time.
+- `export_board` loads tldraw office's web app in a headless browser. It uses about 300 MB while it runs, and runs one at a time. `read_board` does the same to measure shapes, once per change to the board.
 - An agent's comment shows as "<agent> (<person>'s agent)" when the bridge knows one of the person's browsers, else "<agent> for <person> (agent)". In Linear it is posted by the app under that name.
-- Rich text is converted between tldraw and Markdown for paragraphs, line breaks, lists, bold, italic, code, links and mentions. Other formatting is sent as plain text.
+- From board to Linear, comments keep paragraphs, line breaks, lists, bold, italic, code, links and mentions. From Linear to board, they keep paragraphs, line breaks and mentions. Other formatting becomes plain text.

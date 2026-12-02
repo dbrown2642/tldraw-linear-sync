@@ -16,6 +16,8 @@
 
 ## Tests
 
+The end-to-end tests need the setup in the last column running in another terminal.
+
 | Command | What it covers | Needs running |
 |---|---|---|
 | `npm run check` | Type check, unit, fault and scenario tests, Linear schema validation | nothing |

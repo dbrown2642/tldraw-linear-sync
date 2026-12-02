@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 /**
  * @typedef {{ board_id: string, name: string | null, issue_key: string | null, issue_id: string | null,
  *   issue_title: string | null, issue_url: string | null, link_error: string | null, linked_at: number | null,
- *   server_clock: number, seen_at: number | null, active_at: number | null, link_source: string | null,
+ *   seen_at: number | null, active_at: number | null, link_source: string | null,
  *   card_issue_id: string | null, card_title: string | null }} BoardRow
  * @typedef {{ thread_id: string, board_id: string, issue_id: string, root_linear_id: string, origin: 'board' | 'linear',
  *   created_at: number }} ThreadRow
@@ -76,6 +76,8 @@ const MIGRATIONS = [
 	);
 	CREATE INDEX oauth_grant ON oauth (grant_id);
 	CREATE INDEX oauth_uid ON oauth (uid);`,
+	// 8: boards.server_clock was never used (every connection loads the whole board).
+	`ALTER TABLE boards DROP COLUMN server_clock;`,
 ]
 
 function addColumn(db, table, column) {
@@ -213,7 +215,7 @@ export function openStore(path) {
 		failed: (limit = 20) => /** @type {CommentRow[]} */ (any(q(`SELECT * FROM comments WHERE status = 'failed' ORDER BY done_at DESC LIMIT ?`).all(limit))),
 		retryFailed: () => q(`UPDATE comments SET status = 'pending', attempts = 0, next_try_at = 0, queued_at = ? WHERE status = 'failed'`).run(Date.now()),
 		markRetry: (tldrawId, error, attempts) => {
-			// 5s, 10s, 20s ... capped at 10 minutes. Never gives up: "no lost comments".
+			// 5s, 10s, 20s ... capped at 10 minutes. After a day of failures the bridge calls markFailed.
 			const delay = Math.min(5000 * 2 ** attempts, 10 * 60 * 1000)
 			q(`UPDATE comments SET attempts = ?, error = ?, next_try_at = ? WHERE tldraw_id = ?`).run(attempts + 1, error, Date.now() + delay, tldrawId)
 		},

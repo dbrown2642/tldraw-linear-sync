@@ -143,10 +143,22 @@ async function onBoardPage(as, { boardId, pageId, shapeCount, personId, visitorN
 		await page.evaluate((pageId) => {
 			;/** @type {any} */ (window).editor.setCurrentPage(pageId)
 		}, pageId)
-		// Wait until the page has every shape the board holds (it loads over live sync).
-		await page.waitForFunction((n) => /** @type {any} */ (window).editor.getCurrentPageShapeIds().size >= n, shapeCount, {
-			timeout: 30_000,
-		})
+		// Wait until the page has every shape the board held when asked (it loads over live sync), or
+		// until its count holds still for 2 s: someone may have deleted a shape since.
+		await page.waitForFunction(
+			(n) => {
+				const w = /** @type {any} */ (window)
+				const size = w.editor.getCurrentPageShapeIds().size
+				if (size >= n) return true
+				if (w.__shapeCount !== size) {
+					w.__shapeCount = size
+					w.__shapeCountSince = Date.now()
+				}
+				return size > 0 && Date.now() - w.__shapeCountSince > 2000
+			},
+			shapeCount,
+			{ timeout: 30_000, polling: 200 }
+		)
 		return await use(page)
 	} finally {
 		clearTimeout(timer)
@@ -156,40 +168,38 @@ async function onBoardPage(as, { boardId, pageId, shapeCount, personId, visitorN
 
 /** @param {any} page */
 async function exportFrom(page, { format, bounds = undefined, shapeIds = undefined, maxSide }) {
-	{
-		const out = await page.evaluate(
-			async ({ format, maxSide, bounds, shapeIds }) => {
-				const editor = /** @type {any} */ (window).editor
-				const Box = editor.getViewportPageBounds().constructor
-				const plain = (b) => b && { x: b.x, y: b.y, w: b.w, h: b.h }
-				const pageBounds = plain(editor.getCurrentPageBounds())
-				let ids = [...editor.getCurrentPageShapeIds()]
-				if (shapeIds) ids = ids.filter((id) => shapeIds.includes(id))
-				const box = bounds ? new Box(bounds.x, bounds.y, bounds.w, bounds.h) : null
-				if (box) ids = ids.filter((id) => editor.getShapePageBounds(id)?.collides(box))
-				if (!ids.length) return { empty: true }
-				const padding = box ? 0 : 32
-				const area = box ?? editor.getShapesPageBounds(ids)
-				// One image pixel per scaled page unit (pixelRatio 1), so maxSide is the real limit.
-				const scale = format === 'png' ? Math.min(4, maxSide / (Math.max(area.w, area.h) + 2 * padding)) : 1
-				const { blob, width, height } = await editor.toImage(ids, {
-					format,
-					background: true,
-					padding,
-					scale,
-					pixelRatio: 1,
-					...(box && { bounds: box }),
-				})
-				const bytes = new Uint8Array(await blob.arrayBuffer())
-				let s = ''
-				for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
-				return { base64: btoa(s), mimeType: blob.type, width, height, scale, area: plain(area), pageBounds }
-			},
-			{ format, maxSide, bounds: bounds ?? null, shapeIds: shapeIds ?? null }
-		)
-		if (out.empty) return /** @type {any} */ ({ empty: true })
-		const data = Buffer.from(out.base64, 'base64')
-		const size = pngSize(data) ?? { width: Math.round(out.width), height: Math.round(out.height) }
-		return { ...out, ...size, data, mimeType: out.mimeType || (format === 'png' ? 'image/png' : 'image/svg+xml') }
-	}
+	const out = await page.evaluate(
+		async ({ format, maxSide, bounds, shapeIds }) => {
+			const editor = /** @type {any} */ (window).editor
+			const Box = editor.getViewportPageBounds().constructor
+			const plain = (b) => b && { x: b.x, y: b.y, w: b.w, h: b.h }
+			const pageBounds = plain(editor.getCurrentPageBounds())
+			let ids = [...editor.getCurrentPageShapeIds()]
+			if (shapeIds) ids = ids.filter((id) => shapeIds.includes(id))
+			const box = bounds ? new Box(bounds.x, bounds.y, bounds.w, bounds.h) : null
+			if (box) ids = ids.filter((id) => editor.getShapePageBounds(id)?.collides(box))
+			if (!ids.length) return { empty: true }
+			const padding = box ? 0 : 32
+			const area = box ?? editor.getShapesPageBounds(ids)
+			// One image pixel per scaled page unit (pixelRatio 1), so maxSide is the real limit.
+			const scale = format === 'png' ? Math.min(4, maxSide / (Math.max(area.w, area.h) + 2 * padding)) : 1
+			const { blob, width, height } = await editor.toImage(ids, {
+				format,
+				background: true,
+				padding,
+				scale,
+				pixelRatio: 1,
+				...(box && { bounds: box }),
+			})
+			const bytes = new Uint8Array(await blob.arrayBuffer())
+			let s = ''
+			for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+			return { base64: btoa(s), mimeType: blob.type, width, height, scale, area: plain(area), pageBounds }
+		},
+		{ format, maxSide, bounds: bounds ?? null, shapeIds: shapeIds ?? null }
+	)
+	if (out.empty) return /** @type {any} */ ({ empty: true })
+	const data = Buffer.from(out.base64, 'base64')
+	const size = pngSize(data) ?? { width: Math.round(out.width), height: Math.round(out.height) }
+	return { ...out, ...size, data, mimeType: out.mimeType || (format === 'png' ? 'image/png' : 'image/svg+xml') }
 }

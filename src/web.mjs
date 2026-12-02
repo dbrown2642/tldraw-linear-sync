@@ -9,6 +9,7 @@ import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { PendingAuth, authorizeUrl, exchangeCode } from './linear-oauth.mjs'
 import { agentRoutes } from './mcp-http.mjs'
+import { emailOf } from './office.mjs'
 
 /** The picture Linear shows beside comments agents wrote (assets/agent-icon.svg, as PNG). */
 const AGENT_ICON = readFileSync(new URL('../assets/agent-icon.png', import.meta.url))
@@ -195,8 +196,9 @@ export function startWeb({ bridge, port, secret, oauth, webhookSecret }) {
 					return back('notice', 'Connected.')
 				}
 				if (url.pathname === '/linear/revoke') {
-					if (!person.id?.includes('@')) return back('error', 'No Linear tokens are stored for you.')
-					bridge.forgetOwnTokens(person.id.slice(person.id.indexOf(':') + 1), person.name)
+					const email = person.id ? emailOf(person.id) : null
+					if (!email) return back('error', 'No Linear tokens are stored for you.')
+					bridge.forgetOwnTokens(email, person.name)
 					return back('notice', 'Your Linear tokens were deleted.')
 				}
 				if (url.pathname === '/linear/agents/disconnect') {
@@ -267,7 +269,7 @@ function page(st, person, { oauth, notice, error, agents = [], mcpUrl = '' }) {
 	const broken = st.boards.filter((b) => b.link_error)
 	const count = (status) => st.counts.filter((c) => c.status === status).reduce((n, c) => n + c.n, 0)
 	const h = st.health
-	const email = person.id?.includes('@') ? person.id.slice(person.id.indexOf(':') + 1).toLowerCase() : null
+	const email = person.id ? emailOf(person.id) : null
 	const mine = email ? st.grants.find((g) => g.email === email) : null
 	const role = person.adminsExist ? (person.admin ? 'server admin' : 'member') : mayChange && a ? 'connected Linear' : 'member'
 

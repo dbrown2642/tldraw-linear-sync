@@ -72,8 +72,14 @@ export function bridgeHooks({
 	const bridgePerson = { provider, ...identity }
 
 	let serverDb = null
+	// tldraw office writes this database; wait out its brief locks instead of failing a sign-in.
+	const openServerDb = () => {
+		const db = new DatabaseSync(join(dataDir, 'server.sqlite'), { readOnly: true })
+		db.exec('PRAGMA busy_timeout = 2000')
+		return db
+	}
 	const sessionPerson = (token) => {
-		serverDb ??= new DatabaseSync(join(dataDir, 'server.sqlite'), { readOnly: true })
+		serverDb ??= openServerDb()
 		const hash = createHash('sha256').update(token).digest('base64url')
 		const row = serverDb
 			.prepare('SELECT provider, user_id, name FROM sessions WHERE token_hash = ? AND expires_at > ?')
@@ -213,7 +219,7 @@ export function bridgeHooks({
 				const { id } = JSON.parse(as)
 				const sep = typeof id === 'string' ? id.indexOf(':') : -1
 				if (sep < 1 || id.slice(0, sep) !== provider || id.slice(sep + 1) === identity.userId) return null
-				serverDb ??= new DatabaseSync(join(dataDir, 'server.sqlite'), { readOnly: true })
+				serverDb ??= openServerDb()
 				// Their latest sign-in's name, else the name tldraw office has kept for them.
 				const row =
 					serverDb.prepare('SELECT name FROM sessions WHERE provider = ? AND user_id = ? ORDER BY created_at DESC LIMIT 1').get(provider, id.slice(sep + 1)) ??
@@ -244,7 +250,9 @@ export function bridgeHooks({
 				return Response.json(connections.filter((c) => (!board || c.boardId === board) && c.at >= since))
 			}
 			// Agents (MCP) and the sign-in server for them. Public; the bridge checks tokens. The consent
-			// page needs a signed-in person, and its form must come from this site.
+			// page needs a signed-in person, and its form must come from this site. These are the paths of
+			// isAgentPath in mcp-http.mjs, which this file can't import: it runs inside tldraw office,
+			// without the bridge's dependencies.
 			if (url.pathname === '/mcp' || url.pathname.startsWith('/oauth/') || url.pathname.startsWith('/.well-known/oauth-') || url.pathname === '/.well-known/openid-configuration') {
 				if (!url.pathname.startsWith('/oauth/interaction/')) return proxyAgent(request, url, null, ip)
 				const person = personOf(request, url)

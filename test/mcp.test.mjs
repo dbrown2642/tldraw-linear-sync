@@ -58,7 +58,9 @@ describe('redirectAllowed', () => {
 	it('allows loopback http (the person’s own machine)', () => {
 		for (const u of ['http://localhost:5555/callback', 'http://127.0.0.1:1/cb', 'http://[::1]:8080/cb']) assert.ok(redirectAllowed(u, hosts), u)
 	})
-	it('allows an app’s private-use scheme', () => assert.ok(redirectAllowed('cursor.anysphere://oauth/callback', hosts)))
+	it('allows an app’s own URL scheme', () => {
+		for (const u of ['cursor://anysphere.cursor-mcp/oauth/callback', 'vscode://vscode.github-authentication/did-authenticate', 'com.example.app:/cb']) assert.ok(redirectAllowed(u, hosts), u)
+	})
 	it('allows https only to listed addresses, exactly', () => {
 		assert.ok(redirectAllowed('https://claude.ai/api/mcp/auth_callback', hosts))
 		for (const u of ['https://claude.ai/other/page', 'https://claude.ai/api/mcp/auth_callback/x', 'https://claude.ai/api/mcp/auth_callback?next=x', 'https://claude.ai:8443/api/mcp/auth_callback']) assert.ok(!redirectAllowed(u, hosts), u)
@@ -66,7 +68,7 @@ describe('redirectAllowed', () => {
 		assert.ok(!redirectAllowed('https://claude.ai.evil.example/cb', hosts))
 	})
 	it('refuses http to other hosts, plain schemes and junk', () => {
-		for (const u of ['http://evil.example/cb', 'http://localhost.evil.example/cb', 'javascript:alert(1)', 'file:///etc/passwd', 'not a url', '']) assert.ok(!redirectAllowed(u, hosts), u)
+		for (const u of ['http://evil.example/cb', 'http://localhost.evil.example/cb', 'javascript:alert(1)', 'data:text/html,x', 'blob:https://x.test/1', 'file:///etc/passwd', 'not a url', '']) assert.ok(!redirectAllowed(u, hosts), u)
 	})
 })
 

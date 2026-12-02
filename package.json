@@ -27,12 +27,12 @@
     "test": "node --no-warnings --test --test-timeout=20000 test/*.test.mjs",
     "typecheck": "tsc -p .",
     "check": "npm run typecheck && npm test",
-    "test:e2e": "node dev/e2e.mjs",
+    "test:e2e": "node --env-file=.env dev/e2e.mjs",
     "fetch-office": "dev/fetch-office.sh",
     "update-linear-schema": "curl -fsSL -o test/fixtures/linear-schema.graphql https://raw.githubusercontent.com/linear/linear/master/packages/sdk/src/schema.graphql",
     "start:oauth": "MOCK_OAUTH=1 dev/up.sh",
-    "test:e2e:oauth": "node dev/e2e-oauth.mjs",
-    "test:e2e:names": "node dev/e2e-names.mjs",
-    "test:e2e:mcp": "node --no-warnings dev/e2e-mcp.mjs"
+    "test:e2e:oauth": "node --env-file=.env dev/e2e-oauth.mjs",
+    "test:e2e:names": "node --env-file=.env dev/e2e-names.mjs",
+    "test:e2e:mcp": "node --no-warnings --env-file=.env dev/e2e-mcp.mjs"
   }
 }

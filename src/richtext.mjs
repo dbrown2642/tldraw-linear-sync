@@ -2,19 +2,30 @@
 
 const mdEscape = (s) => s.replace(/([\\`*_[\]])/g, '\\$1')
 
+/** Inline code: a backtick fence longer than any run of backticks inside (CommonMark). */
+const codeSpan = (text) => {
+	const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((r) => r.length))
+	const fence = '`'.repeat(longest + 1)
+	const pad = text.startsWith('`') || text.endsWith('`') ? ' ' : ''
+	return `${fence}${pad}${text}${pad}${fence}`
+}
+
 /**
  * TipTap doc -> markdown. `mention(attrs)` returns the markdown for a mention node.
+ * With `plain`, no markdown: text as written, list markers kept, formatting dropped.
  */
-export function toMarkdown(doc, { mention = (a) => `@${a.label ?? a.id}` } = {}) {
+export function toMarkdown(doc, { mention = (a) => `@${a.label ?? a.id}`, plain = false } = {}) {
 	const inline = (nodes = []) =>
 		nodes
 			.map((n) => {
 				if (n.type === 'text') {
-					let t = mdEscape(n.text ?? '')
-					for (const m of n.marks ?? []) {
+					if (plain) return n.text ?? ''
+					const marks = n.marks ?? []
+					// Code first: nothing inside a code span is formatting.
+					let t = marks.some((m) => m.type === 'code') ? codeSpan(n.text ?? '') : mdEscape(n.text ?? '')
+					for (const m of marks) {
 						if (m.type === 'bold') t = `**${t}**`
 						else if (m.type === 'italic') t = `_${t}_`
-						else if (m.type === 'code') t = `\`${n.text}\``
 						else if (m.type === 'strike') t = `~~${t}~~`
 						else if (m.type === 'link' && m.attrs?.href) t = `[${t}](${m.attrs.href})`
 					}
@@ -37,10 +48,12 @@ export function toMarkdown(doc, { mention = (a) => `@${a.label ?? a.id}` } = {})
 				return (n.content ?? []).map((li, i) => block(li, `${(Number(n.attrs?.start) || 1) + i}. `)).join('\n')
 			case 'listItem':
 				return (n.content ?? []).map((c, i) => block(c, i === 0 ? prefix : '  ')).join('\n')
-			case 'codeBlock':
-				return '```\n' + (n.content ?? []).map((t) => t.text ?? '').join('') + '\n```'
+			case 'codeBlock': {
+				const code = (n.content ?? []).map((t) => t.text ?? '').join('')
+				return plain ? code : '```\n' + code + '\n```'
+			}
 			case 'blockquote':
-				return (n.content ?? []).map((c) => block(c, '> ')).join('\n')
+				return (n.content ?? []).map((c) => block(c, plain ? '' : '> ')).join('\n')
 			default:
 				return n.content ? n.content.map((c) => block(c, prefix)).join('\n\n') : ''
 		}
@@ -49,8 +62,8 @@ export function toMarkdown(doc, { mention = (a) => `@${a.label ?? a.id}` } = {})
 	return (doc?.content ?? []).map((n) => block(n)).join('\n\n').replace(/(\S) {2,}(?=\S)/g, '$1 ').trim()
 }
 
-/** Plain text of a TipTap doc, for logs and the settings page. */
-export const toPlainText = (doc) => toMarkdown(doc, { mention: (a) => `@${a.label ?? ''}` }).replace(/[*_`\\]/g, '')
+/** Plain text of a TipTap doc, exactly as written: for agents, logs and the settings page. */
+export const toPlainText = (doc) => toMarkdown(doc, { mention: (a) => `@${a.label ?? ''}`, plain: true })
 
 /**
  * Linear markdown -> TipTap doc. `resolveMention(token)` gets a profile URL or "@handle" and

@@ -51,7 +51,6 @@ export class Linear {
 		return this.rate.limit > 0 && this.rate.remaining < this.rate.limit / 4 && Date.now() < this.rate.reset
 	}
 
-	/** @returns {Promise<any>} */
 	/** The Authorization header value, refreshing app tokens shortly before they expire. */
 	async authorization({ force = false } = {}) {
 		const c = this.credential

@@ -18,6 +18,9 @@ const DAY = 24 * 3600
 
 const esc = (t) => String(t ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 
+/** URL schemes a browser opens itself, never an app on the person's machine. */
+const BROWSER_SCHEMES = new Set(['javascript:', 'data:', 'file:', 'blob:', 'about:', 'ftp:', 'ws:', 'wss:', 'view-source:', 'vbscript:', 'filesystem:', 'chrome:', 'edge:', 'mailto:', 'tel:', 'sms:'])
+
 /** Where an authorization code may be sent: the person's machine, an app's own URL scheme, or a listed web address. */
 export function redirectAllowed(uri, uris) {
 	const u = URL.parse(String(uri))
@@ -25,8 +28,9 @@ export function redirectAllowed(uri, uris) {
 	if (u.protocol === 'http:') return ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)
 	// Exactly a listed address: any other page on the same site could leak the code.
 	if (u.protocol === 'https:') return uris.some((x) => URL.parse(x)?.href === u.href)
-	// RFC 8252 private-use scheme (reverse domain name, e.g. cursor://...): opens an app on the same machine.
-	return /^[a-z][a-z0-9+-]*(\.[a-z0-9+-]+)+:$/.test(u.protocol)
+	// An app's own URL scheme (RFC 8252 private-use, e.g. cursor:// or com.example.app://) opens that
+	// app on the person's machine. Schemes a browser handles itself could leak the code elsewhere.
+	return /^[a-z][a-z0-9+.-]*:$/.test(u.protocol) && !BROWSER_SCHEMES.has(u.protocol)
 }
 
 const PRIVATE = new BlockList()
@@ -36,10 +40,8 @@ const V4 = [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8
 const V6 = [['::', 127], ['fc00::', 7], ['fe80::', 10], ['ff00::', 8]]
 for (const [net, bits] of V4) PRIVATE.addSubnet(net, bits, 'ipv4')
 for (const [net, bits] of V6) PRIVATE.addSubnet(net, bits, 'ipv6')
-const isPublicAddress = (address) => {
-	const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address)?.[1]
-	return mapped ? !PRIVATE.check(mapped, 'ipv4') : !PRIVATE.check(address, isIP(address) === 6 ? 'ipv6' : 'ipv4')
-}
+// BlockList also matches IPv4-mapped IPv6 addresses (::ffff:127.0.0.1) against the IPv4 ranges.
+const isPublicAddress = (address) => !PRIVATE.check(address, isIP(address) === 6 ? 'ipv6' : 'ipv4')
 
 /** oidc-provider storage in the bridge database (table `oauth`). */
 export function sqliteAdapter(db, now) {

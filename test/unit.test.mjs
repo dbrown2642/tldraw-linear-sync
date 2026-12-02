@@ -10,7 +10,7 @@ import { buildSchema, parse, validate } from 'graphql'
 import { boardIdsIn, mdText, ticketKeyIn } from '../src/bridge.mjs'
 import { deepLinkFor } from '../src/deep-link.mjs'
 import { Linear } from '../src/linear.mjs'
-import { fromMarkdown, toMarkdown } from '../src/richtext.mjs'
+import { fromMarkdown, toMarkdown, toPlainText } from '../src/richtext.mjs'
 import { openStore } from '../src/store.mjs'
 import { applyObjectDiff } from '../src/sync-client.mjs'
 import { canChange } from '../src/web.mjs'
@@ -61,6 +61,23 @@ describe('toMarkdown', () => {
 		] }
 		assert.equal(toMarkdown(body), 'one\n\n- item')
 	})
+})
+
+describe('toPlainText', () => {
+	const doc = (...content) => ({ type: 'doc', content: [{ type: 'paragraph', content }] })
+	const text = (t, marks) => ({ type: 'text', text: t, ...(marks && { marks }) })
+	it('keeps text exactly as written', () =>
+		assert.equal(toPlainText(doc(text('snake_case, a * b, C:\\dir, `x` '), text('bold', [{ type: 'bold' }]))), 'snake_case, a * b, C:\\dir, `x` bold'))
+})
+
+describe('toMarkdown inline code', () => {
+	const doc = (...content) => ({ type: 'doc', content: [{ type: 'paragraph', content }] })
+	const text = (t, marks) => ({ type: 'text', text: t, ...(marks && { marks }) })
+	it('keeps outer formatting in either mark order', () => {
+		assert.equal(toMarkdown(doc(text('x', [{ type: 'bold' }, { type: 'code' }]))), '**`x`**')
+		assert.equal(toMarkdown(doc(text('x', [{ type: 'code' }, { type: 'bold' }]))), '**`x`**')
+	})
+	it('fences code that contains backticks', () => assert.equal(toMarkdown(doc(text('a`b', [{ type: 'code' }]))), '``a`b``'))
 })
 
 describe('fromMarkdown', () => {
@@ -114,7 +131,7 @@ describe('canChange (who may connect or disconnect Linear)', () => {
 describe('store', () => {
 	it('opens a fresh database and reopens it (migrations are repeatable)', () => {
 		const s = tempStore()
-		assert.equal(s.db.prepare('PRAGMA user_version').get().user_version, 7)
+		assert.equal(s.db.prepare('PRAGMA user_version').get().user_version, 8)
 	})
 
 	it('upgrades a database from before versioning, and rescans pasted links', () => {
@@ -133,7 +150,7 @@ describe('store', () => {
 			INSERT INTO comments VALUES ('comment:a', 'L', 't', 'b', 'to_linear', 'done', '{}', 0, 0, NULL, 1, 2);`)
 		old.close()
 		const s = openStore(path)
-		assert.equal(s.db.prepare('PRAGMA user_version').get().user_version, 7)
+		assert.equal(s.db.prepare('PRAGMA user_version').get().user_version, 8)
 		assert.equal(s.get('links_cursor'), null, 'pasted links get rescanned')
 		assert.equal(s.get('linear_api_key'), 'k', 'settings kept')
 		assert.equal(s.board('b').issue_key, 'OPS-57', 'boards kept')

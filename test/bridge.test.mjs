@@ -218,6 +218,29 @@ describe('more failure cases', () => {
 		assert.equal(t.store.oldestWaitingSince(), null)
 	})
 
+	it('fails a reply along with its thread’s failed first comment, and Retry brings both back in order', async () => {
+		const t = await linked([thread('comment-thread:a'), comment('comment:a', 'comment-thread:a', 1)])
+		t.linear.failCreates = 1000
+		const exists = t.linear.commentExists.bind(t.linear)
+		t.linear.commentExists = async () => false
+		await t.drain()
+		t.tick(25 * 3600_000)
+		t.store.retryNow()
+		await t.drain()
+		assert.equal(t.store.comment('comment:a').status, 'failed')
+		t.client.records.set('comment:b', comment('comment:b', 'comment-thread:a', 2))
+		t.bridge.rescan(BOARD)
+		await t.drain()
+		assert.equal(t.store.comment('comment:b').status, 'failed', 'not skipped: it can still be delivered')
+		t.linear.failCreates = 0
+		t.linear.commentExists = exists
+		t.store.retryFailed()
+		await t.drain()
+		await t.drain()
+		assert.deepEqual([t.store.comment('comment:a').status, t.store.comment('comment:b').status], ['done', 'done'])
+		assert.equal(t.linear.comments[1].parentId, t.linear.comments[0].id)
+	})
+
 	it('posts history (comments from before the link) without re-notifying anyone', async () => {
 		const old = comment('comment:a', 'comment-thread:a', 1, {
 			body: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'ping ' }, { type: 'mention', attrs: { id: 'dev:alice@x.test', label: 'Alice' } }] }] },
@@ -629,6 +652,21 @@ describe('health', () => {
 		await t.bridge.guard('links', async () => {})
 		await t.bridge.guard('boards', async () => {})
 		assert.equal(t.bridge.health().ok, true)
+	})
+
+	it('a pause for Linear’s request quota is not a failure', async () => {
+		const t = setup()
+		for (const job of ['linear', 'links', 'boards']) await t.bridge.guard(job, async () => {})
+		t.linear.quotaLow = true
+		let ran = false
+		for (let i = 0; i < 5; i++) {
+			t.tick(60_000)
+			await t.bridge.guard('linear', async () => {})
+			await t.bridge.guard('boards', async () => {})
+			await t.bridge.guard('links', async () => (ran = true))
+		}
+		assert.equal(ran, false, 'the link check paused')
+		assert.equal(t.bridge.health().ok, true, JSON.stringify(t.bridge.health().problems))
 	})
 
 	it('reports Linear being unreachable for more than a few minutes', async () => {

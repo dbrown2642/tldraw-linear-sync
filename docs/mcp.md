@@ -16,7 +16,7 @@ The desktop app has its own agent API, but that works only on the same machine, 
 |---|---|
 | `list_boards` | Lists the boards the person can open, newest activity first. |
 | `create_board` | Creates an empty board, owned by the person. |
-| `read_board` | Returns a page's shapes and the board's comment threads, with plain text added. The format matches the desktop app's agent API (`getShapes`, `getComments`). |
+| `read_board` | Returns an outline of a page: each shape's ID, type, color, bounds and text, top to bottom, plus the board's comment threads. Freehand drawings are listed separately. Given shape IDs or an area, it returns those shapes' full tldraw records instead, as the desktop app's `getShapes` does. |
 | `export_board` | Returns a PNG or SVG from tldraw office's own export, run in a headless browser on the server. |
 | `comment` | Replies to a thread, or starts one on a shape or a point. The comment appears as the person's agent and is copied to Linear like any other. |
 

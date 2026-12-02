@@ -88,9 +88,11 @@ export class Bridge {
 		/** @type {Map<string, SyncClient>} */
 		this.clients = new Map()
 		this.connecting = new Set()
+		/** Bumped when every board connection is closed, so connections still opening are dropped. */
+		this.generation = 0
 		/** @type {NodeJS.Timeout[]} */
 		this.timers = []
-		/** @type {Record<string, { busySince?: number, lastOk?: number, lastError?: any, lastErrorAt?: number, failingSince?: number, outageLogged?: boolean }>} */
+		/** @type {Record<string, { busySince?: number, lastOk?: number, pausedAt?: number, lastError?: any, lastErrorAt?: number, failingSince?: number, outageLogged?: boolean }>} */
 		this.jobs = {}
 		/** boards the bridge wants open but isn't connected to -> since when */
 		this.boardDownSince = new Map()
@@ -135,6 +137,7 @@ export class Bridge {
 	}
 
 	stop() {
+		this.generation++
 		for (const t of this.timers) clearInterval(t)
 		for (const c of this.clients.values()) c.close()
 		this.clients.clear()
@@ -144,8 +147,12 @@ export class Bridge {
 	async guard(name, fn) {
 		const job = (this.jobs[name] ??= {})
 		if (job.busySince || (!this.linear && name !== 'boards')) return
-		// When Linear's quota runs low, skip the optional work and keep only sending.
-		if (['links', 'users'].includes(name) && this.linear?.quotaLow) return
+		// When Linear's quota runs low, skip the optional work and keep only sending. A deliberate
+		// pause isn't a failure: health counts staleness from the last pause, not the last run.
+		if (['links', 'users'].includes(name) && this.linear?.quotaLow) {
+			job.pausedAt = this.now()
+			return
+		}
 		job.busySince = this.now()
 		try {
 			// A job that returns SKIPPED did no work: it neither succeeded nor failed, so it must not
@@ -290,6 +297,7 @@ export class Bridge {
 		this.store.setJson('linear_oauth', null)
 		this.store.setJson('linear_account', null)
 		this.linear = null
+		this.generation++
 		for (const c of this.clients.values()) c.close()
 		this.clients.clear()
 		this.boardDownSince.clear()
@@ -401,6 +409,7 @@ export class Bridge {
 
 	async connectBoard(boardId) {
 		this.connecting.add(boardId)
+		const generation = this.generation
 		try {
 			const info = await this.office.board(boardId)
 			const client = this.makeClient({ origin: this.origin, boardId, schema: info.schema.serialized, headers: this.office.headers })
@@ -414,6 +423,8 @@ export class Bridge {
 				this.seenPresence.delete(boardId)
 			})
 			await client.connect()
+			// Disconnected or stopped while this was connecting: don't leave the new connection open.
+			if (this.generation !== generation) return client.close()
 			this.clients.set(boardId, client)
 			this.seenPresence.set(boardId, new Set())
 			// Records in the connect message arrived before the client was registered.
@@ -597,6 +608,8 @@ export class Bridge {
 		if (!payload.root) {
 			const root = this.store.commentByLinear(thread.root_linear_id)
 			if (root?.direction === 'to_linear' && root.status === 'pending') return // the thread's first comment goes first
+			// The first comment gave up: fail the reply with it, so "Retry failed" brings both back, in order.
+			if (root?.direction === 'to_linear' && root.status === 'failed') return this.store.markFailed(row.tldraw_id, "its thread's first comment could not be delivered")
 			parentId = thread.root_linear_id
 		}
 		const { body, author, createAsUser, displayIconUrl } = await this.linearBody(comment, client.records.get(row.thread_id), row.board_id, payload.root)
@@ -1088,7 +1101,7 @@ export class Bridge {
 			}
 			const stale = (name) => {
 				const job = this.jobs[name]
-				const since = job?.lastOk ?? this.startedAt
+				const since = Math.max(job?.lastOk ?? this.startedAt, job?.pausedAt ?? 0)
 				return now - since > JOB_STALE_MS ? job : null
 			}
 			for (const [name, what] of [['linear', 'Checking Linear for new comments'], ['links', 'Checking Linear for pasted board links'], ['boards', 'Reaching tldraw office']]) {

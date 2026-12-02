@@ -12,7 +12,7 @@ tldraw office is tldraw's whiteboard app, with a server you host yourself. This 
 
 ## Requirements
 
-- An Ubuntu 24.04 server with a domain name. The setup script installs tldraw office on it, from tldraw's releases. tldraw office is tldraw's software, under [tldraw's terms](https://office.tldraw.com/docs/license.md).
+- For production, an Ubuntu 24.04 server with a domain name. The setup script installs tldraw office on it, from tldraw's releases. tldraw office is tldraw's software (not open source). Running a server needs a [license key from tldraw](https://office.tldraw.com/docs/license.md).
 - Node.js 22.13 or later.
 - A Linear workspace where you can create an OAuth app.
 
@@ -40,7 +40,7 @@ The issue then shows a link card for the board.
 
 **Linear to board.** Replies to a synced thread appear in the board thread. Other comments on the issue stay in Linear, unless an admin turns on copying them.
 
-**Authors.** A comment is posted from its author's own Linear account, if they allowed it when signing in. Otherwise the bridge's Linear app posts it under their name and picture.
+**Authors.** Signing in with Linear lets the bridge post a person's comments from their own Linear account. Without that permission, the bridge's Linear app posts them under the person's name and picture.
 
 **Reactions** on synced comments are copied both ways, as the person who reacted.
 
@@ -73,10 +73,10 @@ Tests:
 
 ```sh
 npm run check      # type check and all non-browser tests
-npm run test:e2e   # browser tests, with `npm run start:mock` running
+npm run test:e2e   # browser tests; run `npm run start:mock` in another terminal first
 ```
 
-The end-to-end tests read `.env`, which the first start creates. Load it first with `set -a; . ./.env; set +a`. [docs/structure.md](docs/structure.md) lists the other test suites and explains the code layout.
+[docs/structure.md](docs/structure.md) lists the other test suites and explains the code layout.
 
 ## License
 
