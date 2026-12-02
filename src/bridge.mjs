@@ -504,7 +504,8 @@ export class Bridge {
 				const since = seenAt - (source === 'connect' ? 10 * 60_000 : DEVICE_WINDOW_MS)
 				const conns = await this.office.connections(boardId, since)
 				const recent = conns.filter((c) => c.at <= seenAt)
-				// Someone who isn't signed in (e.g. a share link) could be the new device: can't tell.
+				// A connection without a sign-in (the bridge's own, or one the sign-in module let through)
+				// could be the new device: can't tell.
 				if (recent.some((c) => !c.person)) return
 				const people = new Map(recent.map((c) => [c.person.id, c.person]))
 				const devicesHere = new Set(client.byType('instance_presence').map((r) => r.userId))

@@ -25,13 +25,13 @@ Comments that cannot be delivered wait in the bridge's outbox and are retried, w
 
 | Status on `/linear` | Action |
 |---|---|
-| Page shows "Linear sync is unavailable: the bridge process is not running." | `sudo systemctl status tldraw-linear-bridge`. If it isn't restarting, run `journalctl -u tldraw-linear-bridge -n 200` and send the output to the maintainer. |
+| Page shows "Linear sync is unavailable: the bridge process is not running." | `sudo systemctl status tldraw-linear-bridge`. If it isn't restarting, run `journalctl -u tldraw-linear-bridge -n 200` and open an issue in this project's GitHub repository with the relevant part (remove names and comment text). |
 | "Linear rejected the credentials" | Click **Disconnect**, then **Connect Linear**. Happens when the app is uninstalled or its access revoked, after more than 30 days without a token refresh (e.g. the server was off), or after restoring an older backup. |
 | "Checking Linear … has failed" | Linear is unreachable from the server. Check <https://linearstatus.com> and the server's network. Syncing resumes on its own. |
 | "Polling found Linear comments that the webhook did not deliver" | In the Linear app's settings, check that the webhook URL is `https://<server>/linear/webhook`, the Comments event is selected, and the signing secret matches `LINEAR_WEBHOOK_SECRET` in `/etc/tldraw-office.env`. |
 | "Reaching tldraw office has failed" | `sudo systemctl status tldraw-office`; `sudo systemctl restart tldraw-office`. |
 | "Not connected to board …" | If tldraw office was just upgraded, roll back (see [Upgrading tldraw office](#upgrading-tldraw-office)). Otherwise restart the bridge. |
-| "The oldest waiting comment has waited …" | The **Waiting** table lists each comment and its last error. Click **Retry now**. If the error persists, send it to the maintainer. |
+| "The oldest waiting comment has waited …" | The **Waiting** table lists each comment and its last error. Click **Retry now**. If the error persists, open an issue with the error message. |
 | "… moved to Failed" | The **Failed** table lists the errors. Resolve the cause (e.g. a deleted issue, revoked access), then click **Retry failed and waiting comments**. |
 | Someone's comments appear as "<name> (via tldraw office)", or their board reactions don't reach Linear | **People** on `/linear` lists each person's granted scopes; comments need `write` or `comments:create`, reactions `write`. They sign out and sign in again, and approve. The Activity log notes when Linear refused someone's permission. |
 | Health OK, but a comment did not sync | Check **Linked boards**. Only linked boards sync, and resolved threads are not copied when a board is first linked. If the board is linked, report the board link and the time of the comment. |
@@ -46,7 +46,7 @@ To roll back, run `setup.sh` from the previous version.
 
 ## Upgrading tldraw office
 
-The bridge depends on undocumented parts of tldraw office (see [findings.md](findings.md)), so the version is pinned in `office-server.lock.json` and never updated automatically.
+The bridge depends on undocumented parts of tldraw office (its live-sync protocol, comment records and sign-in module), so the version is pinned in `office-server.lock.json` and never updated automatically.
 
 1. Set `version`, `url` and `sha256` in `office-server.lock.json` to the new release. The URL has the form `…/releases/download/server-v<version>/office-server.js`, and the checksum is in the release's `office-server.js.sha256`.
 2. Push. CI runs every test against the new build.
@@ -60,7 +60,7 @@ Upgrade the desktop app at around the same time. tldraw notes that the app can't
 - stops both services, archives `/var/lib/tldraw-office` and `/var/lib/tldraw-linear-bridge` to `/var/backups/tldraw/tldraw-<date>.tgz`, and starts the services again (a few seconds of downtime);
 - keeps 14 archives.
 
-Archives contain Linear credentials, so the folder is readable by root only. Lightsail's automatic snapshots back up the whole server separately.
+Archives contain Linear credentials, so the folder is readable by root only. Server snapshots from your hosting provider, if enabled, back up the whole server separately.
 
 To restore:
 1. `sudo systemctl stop tldraw-linear-bridge tldraw-office`
@@ -68,7 +68,7 @@ To restore:
 3. `sudo systemctl start tldraw-office tldraw-linear-bridge`
 4. If `/linear` shows "Linear rejected the credentials", click **Disconnect** and **Connect Linear**. Linear replaces the refresh token on every refresh (about daily), so the one in a backup older than a day has usually been replaced.
 
-Board edits made after the backup are lost. Comments made after the backup are synced again without duplicates, as long as they were made after 2026-11-20; comments synced before that date used random ids, so they can be posted again.
+Board edits made after the backup are lost. Comments made after the backup are synced again without duplicates.
 
 ## Agents (MCP)
 
@@ -79,7 +79,7 @@ Board edits made after the backup are lost. Comments made after the backup are s
 
 ## Known limitations
 
-- tldraw office does not verify who wrote a comment: the browser sets the author (a device id). The page shown after signing in reports the browser's device id to the bridge and sets the browser's display name to the person's Linear username. The desktop app keeps its own preferences, so for it the bridge matches the device to a sign-in by timing (when exactly one signed-in person connects to the board just before the device appears). A signed-in person who deliberately copies a colleague's device id can make a board comment appear as theirs, on the board and, if the colleague allowed posting as themselves, from the colleague's own Linear account.
+- tldraw office does not verify who wrote a comment, so a signed-in person can post from a colleague's Linear account by copying the colleague's device id. See [Comment authors](../README.md#comment-authors).
 - Removing a board's link from an issue does not unlink the board. Paste the link into another issue, or put an issue identifier in the board name.
 - A board copied with its record ids intact (for example exported and imported again) is treated as the original.
 - After a restore, a link in an issue description counts as pasted at restore time, so it can take precedence over a link pasted in a comment more recently.

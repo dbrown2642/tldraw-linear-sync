@@ -4,12 +4,9 @@ One server runs tldraw office, the bridge, and Caddy (HTTPS). People sign in wit
 
 ## 1. Server
 
-Amazon Lightsail, Linux/Unix, **Ubuntu 24.04 LTS**, 2 GB plan.
+A server running **Ubuntu 24.04 LTS** with 2 GB of memory and a fixed public IP address. Its firewall allows TCP 22, 80 and 443 only. Turn on your provider's automatic snapshots if it has them.
 
-1. Create the instance in the region closest to the team.
-2. **Networking → Attach static IP.**
-3. **Networking → IPv4 firewall:** allow TCP 22, 80 and 443. Remove other rules.
-4. **Snapshots → Enable automatic snapshots.**
+On Amazon Lightsail, for example: a Linux/Unix instance on the 2 GB plan in the region closest to the team, then **Networking → Attach static IP**, the **IPv4 firewall** rules above, and **Snapshots → Enable automatic snapshots**.
 
 ## 2. DNS
 
@@ -33,10 +30,11 @@ The first callback URL is for signing in to tldraw office. The second is for con
 
 ## 4. Install
 
-Copy the committed code to the server (not the working folder: it can contain local data and keys), then run the setup script:
+Copy the committed code to the server (not the working folder: it can contain local data and keys), then run the setup script. From your clone of this repository:
 
 ```sh
-git -C tldraw-linear-sync archive --format=tar.gz -o tldraw-linear-sync.tar.gz main
+git archive --format=tar.gz -o ../tldraw-linear-sync.tar.gz HEAD
+cd ..
 scp tldraw-linear-sync.tar.gz ubuntu@office.example.com:
 ssh ubuntu@office.example.com
 mkdir -p tldraw-linear-sync && tar -xzf tldraw-linear-sync.tar.gz -C tldraw-linear-sync && cd tldraw-linear-sync

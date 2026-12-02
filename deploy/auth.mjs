@@ -12,6 +12,7 @@ const bridge = bridgeHooks({ provider: 'linear' })
 // so the bridge knows whose comments come from it.
 const signin = linearSignIn({ onTokens: (person, tokens) => bridge.saveLinearTokens(person, tokens), deviceReportPath: '/linear/device' })
 
+// tldraw office writes auth-adapter.d.ts beside this module when it starts.
 /** @type {import('./auth-adapter.d.ts').AuthAdapter} */
 export default {
 	signInPath: signin.signInPath,

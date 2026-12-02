@@ -3,9 +3,11 @@
 // replies by webhook, token refresh.
 // Needs `npm run start:oauth` running (separate data: office-data-oauth/, bridge-data/oauth.sqlite).
 import { DatabaseSync } from 'node:sqlite'
+import { mkdirSync } from 'node:fs'
 import { chromium } from 'playwright'
 import { SyncClient, randomId } from '../src/sync-client.mjs'
 
+mkdirSync('captures/shots', { recursive: true }) // screenshots (not committed)
 const ORIGIN = 'http://localhost:3333'
 const MOCK = 'http://127.0.0.1:3399'
 const shots = 'captures/shots/oauth'

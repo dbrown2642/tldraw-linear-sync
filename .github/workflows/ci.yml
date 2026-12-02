@@ -98,8 +98,9 @@ jobs:
 
   tldraw-release:
     # Not a failure of ours, but someone should know: a newer tldraw office is out, and the
-    # upgrade checklist (docs/runbook.md) should be run before the server takes it.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # upgrade checklist (docs/runbook.md) should be run before the server takes it. Fails the run
+    # (so GitHub emails) only in repositories that set the variable WATCH_TLDRAW_RELEASES to true.
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && vars.WATCH_TLDRAW_RELEASES == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

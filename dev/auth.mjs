@@ -27,6 +27,7 @@ label{display:block;margin:8px 0}input{display:block;width:100%;padding:6px 8px;
 ${PEOPLE.map((p) => `<button name="who" value="${p.userId}" formnovalidate>${escape(p.name)}</button>`).join(' ')}
 </form>`
 
+// tldraw office writes auth-adapter.d.ts beside this module when it starts.
 /** @type {import('./auth-adapter.d.ts').AuthAdapter} */
 export default {
 	signInPath: '/login',

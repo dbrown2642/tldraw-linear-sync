@@ -2,9 +2,11 @@
 // same board at the same moment. Each browser is named by its owner's Linear username and matched to
 // them; a comment made on the board and a reply made in Linear show the same name to both people.
 // Needs `npm run start:oauth` running. Screenshots: captures/shots/names-*.png
+import { mkdirSync } from 'node:fs'
 import { chromium } from 'playwright'
 import { DatabaseSync } from 'node:sqlite'
 import { SyncClient, randomId } from '../src/sync-client.mjs'
+mkdirSync('captures/shots', { recursive: true }) // screenshots (not committed)
 const ORIGIN = 'http://localhost:3333', MOCK = 'http://127.0.0.1:3399'
 const headers = { 'x-bridge-secret': process.env.BRIDGE_SECRET }
 const check = (ok, what) => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${what}`); if (!ok) process.exitCode = 1 }

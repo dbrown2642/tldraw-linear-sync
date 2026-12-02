@@ -1,6 +1,8 @@
 # tldraw office ↔ Linear comment sync
 
-Copies comment threads between tldraw office boards and Linear issues, in both directions. Also serves an MCP endpoint, so coding agents can use boards without the tldraw office app (see [Agents](#agents-mcp)).
+Copies comment threads between [tldraw office](https://office.tldraw.com) boards and Linear issues, in both directions. Also serves an MCP endpoint, so coding agents can read boards without the tldraw office app (see [Agents](#agents-mcp)).
+
+tldraw office is tldraw's whiteboard app, with a server you host yourself. This project runs beside that server and plugs into its sign-in module. It includes a sign-in module for Linear accounts. The tldraw office server isn't included: `npm run fetch-office` downloads the pinned build from tldraw's releases, and running it needs a license key from tldraw. This project isn't affiliated with or endorsed by tldraw.
 
 ## Behavior
 
@@ -22,7 +24,18 @@ Copies comment threads between tldraw office boards and Linear issues, in both d
 - **Authors.**
   - Connected as the Linear app, a comment is posted by its author's own Linear account if they allowed it when signing in with Linear; they are then subscribed to the issue. Otherwise the app posts it as "<Linear display name> (via <app>)" with their Linear picture. If Linear later refuses a person's permission (revoked or expired), their comments are posted by the app until they sign in again.
   - Connected with an API key, they are posted as the key's owner, with the author's name in bold.
+  - tldraw office doesn't verify who wrote a comment; see [Comment authors](#comment-authors).
 - **Not synced:** unlinked boards; resolved threads when a board is first linked; Linear comments made before the board was linked; edits, deletions, resolving, attachments.
+
+## Comment authors
+
+tldraw office doesn't verify who wrote a comment. Each comment carries an id that the browser or app picks for itself, and the server stores it unchecked. The bridge matches these ids to people: the page shown after signing in with Linear reports the browser's id, and for the desktop app the bridge goes by which signed-in person connected just before the id appeared. A comment from a matched id is posted from that person's own Linear account, and their reactions are added as them.
+
+So anyone who can comment on a board can post from a colleague's Linear account. They copy the colleague's id, which everyone on the board can see, into their own browser. Only signed-in people who can open the board can do this; on the included setup, that means members of your Linear workspace (not guests). Run the bridge only where everyone who signs in is trusted that far, such as a single team's workspace.
+
+The bridge can't fix this itself, because it only sees comments after tldraw office has stored them. It needs tldraw office to set each comment's author from the sign-in that sent it.
+
+## Status page
 
 `/linear` shows the workspace connection, status, the signed-in person's Linear authorization, and the sync rules; to admins also linked boards, each person's granted scopes, waiting and failed comments, settings, and activity. `/linear/health` is for uptime monitoring. See [docs/runbook.md](docs/runbook.md).
 
@@ -49,7 +62,7 @@ Shapes are read-only. People see and disconnect their agents under **Agents** on
 How it works:
 - **Sign-in:** [oidc-provider](https://github.com/panva/node-oidc-provider) (OAuth 2.1: PKCE, Client ID Metadata Documents and Dynamic Client Registration, resource-bound tokens, refresh-token rotation), stored in the bridge database. Consent requires a tldraw office sign-in. Codes go only to loopback addresses, an app's private URL scheme, or the exact addresses in `MCP_REDIRECT_URIS` (default: Claude's callback on claude.ai and claude.com).
 - **MCP:** the official SDK (`@modelcontextprotocol/server`), stateless JSON over HTTP; 2025-era clients are served too.
-- **Acting as the person:** the bridge calls tldraw office with its secret and `x-bridge-as: {"id": "<sign-in id>"}`; the sign-in module (`getUser`) answers with that person, under the name tldraw office already has for them. Only people of the configured sign-in provider who have signed in before can be named.
+- **Acting as the person:** the bridge calls tldraw office with its secret and `x-bridge-as: {"id": "<sign-in id>"}`; the sign-in module (`getUser`) answers with that person, under the name tldraw office already has for them. Only people of the configured sign-in provider who have signed in before can be named. The sign-in module recognizes the bridge by `BRIDGE_SECRET`. It also requires a local address, but behind a reverse proxy on the same machine every request is local, so the secret is the real protection: keep it out of logs and shared files.
 
 ## Running locally
 
@@ -79,11 +92,17 @@ CI (`.github/workflows/ci.yml`) runs all of these on every push and daily. It al
 | Path | Purpose |
 |---|---|
 | `src/bridge.mjs` | Sync engine: board connections, outbox, Linear polling and webhooks, health. |
-| `src/sync-client.mjs` | tldraw live-sync client (protocol v8); no tldraw-licensed code. |
+| `src/sync-client.mjs` | tldraw live-sync client (protocol v8), written from the wire format; uses no tldraw packages. |
 | `src/linear.mjs`, `src/linear-oauth.mjs` | Linear GraphQL client; OAuth with PKCE and token refresh. |
 | `src/store.mjs` | The bridge's SQLite state, with versioned migrations. |
 | `src/web.mjs` | `/linear` status page, `/health`, `/webhook`. |
 | `src/mcp.mjs`, `src/mcp-auth.mjs`, `src/mcp-http.mjs`, `src/export.mjs` | MCP tools, the OAuth server for MCP clients, their HTTP routes, board export. |
 | `src/bridge-hooks.mjs`, `src/linear-signin.mjs` | Run inside tldraw office's sign-in module: bridge identity (and acting as a person for MCP), connection log, `/linear` and MCP proxy, Sign in with Linear. |
 | `deploy/` | Server setup script, systemd units, backup, production sign-in module. |
-| `docs/` | [deploy.md](docs/deploy.md), [runbook.md](docs/runbook.md), [findings.md](docs/findings.md) (tldraw office internals). |
+| `dev/` | Running locally: start scripts, development sign-in module, fake Linear, end-to-end tests. |
+| `docs/` | [deploy.md](docs/deploy.md), [runbook.md](docs/runbook.md). |
+| `test/fixtures/linear-schema.graphql` | Linear's GraphQL schema, from [Linear's SDK](https://github.com/linear/linear/blob/master/packages/sdk/src/schema.graphql) (MIT); `npm run update-linear-schema` refreshes it. |
+
+## License
+
+MIT; see [LICENSE](LICENSE). tldraw office and its server are tldraw's, under tldraw's own terms, and aren't part of this repository.

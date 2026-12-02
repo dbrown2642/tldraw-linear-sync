@@ -1,5 +1,5 @@
 // Build a tldraw office link to the spot a comment thread is anchored to.
-// Format copied from the deep-link spec (s<shapeIds> | p<pageId> | v<x>.<y>.<w>.<h>[.<pageId>]).
+// Follows tldraw's deep-link format (s<shapeIds> | p<pageId> | v<x>.<y>.<w>.<h>[.<pageId>]).
 const enc = (s) => encodeURIComponent(s).replace(/\./g, '%2E')
 const bare = (id, prefix) => (id.startsWith(prefix) ? id.slice(prefix.length) : id)
 // Minimum area to show, so the app lands at or below 100% zoom on a typical window.

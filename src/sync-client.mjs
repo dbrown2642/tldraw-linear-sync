@@ -20,6 +20,7 @@ export const randomId = () => randomBytes(16).toString('base64url').slice(0, 21)
 export function applyObjectDiff(obj, diff) {
 	const out = Array.isArray(obj) ? [...obj] : { ...obj }
 	for (const [key, op] of Object.entries(diff)) {
+		if (key === '__proto__') continue // would replace the object's prototype
 		switch (op[0]) {
 			case 'put':
 				out[key] = op[1]

@@ -3,7 +3,9 @@
 node_modules/
 vendor/
 office-data/
-captures/raw/
+captures/
+up.log
+e2e*.log
 .env
 *.local.*
 bridge-data/
