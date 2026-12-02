@@ -1099,14 +1099,15 @@ export class Bridge {
 			if (this.webhookMissedAt && now - this.webhookMissedAt < 3600_000) {
 				add('Polling found Linear comments that the webhook did not deliver. Check the webhook URL and signing secret in the Linear app; comments still sync, up to 2 minutes late.', 'Linear webhook deliveries are missing.')
 			}
+			// Since when a job has had no success or deliberate pause.
+			const quietSince = (job) => Math.max(job?.lastOk ?? this.startedAt, job?.pausedAt ?? 0)
 			const stale = (name) => {
 				const job = this.jobs[name]
-				const since = Math.max(job?.lastOk ?? this.startedAt, job?.pausedAt ?? 0)
-				return now - since > JOB_STALE_MS ? job : null
+				return now - quietSince(job) > JOB_STALE_MS ? job : null
 			}
 			for (const [name, what] of [['linear', 'Checking Linear for new comments'], ['links', 'Checking Linear for pasted board links'], ['boards', 'Reaching tldraw office']]) {
 				const job = stale(name)
-				if (job) add(`${what} has failed for ${ago(job.lastOk ?? this.startedAt, now)}${job.lastError ? `: ${job.lastError.message}` : ''}.`, `${what} is failing.`)
+				if (job) add(`${what} has failed for ${ago(quietSince(job), now)}${job.lastError ? `: ${job.lastError.message}` : ''}.`, `${what} is failing.`)
 			}
 			const drainBusy = this.jobs.drain?.busySince
 			if (drainBusy && now - drainBusy > JOB_STALE_MS) add(`Sending has not completed for ${ago(drainBusy, now)}.`, 'Sending is stuck.')

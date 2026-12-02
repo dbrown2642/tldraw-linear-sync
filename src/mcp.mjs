@@ -313,14 +313,15 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 
 				if (!shapeIds && !bounds) {
 					const drawings = onPage.filter((s) => s.type === 'draw' || s.type === 'highlight')
-					const estimated = m ? null : pageBoundsOf(records)
+					// Estimate once, and only if some drawing has no measured bounds.
+					const estimated = drawings.some((d) => !m?.bounds[d.id]) ? pageBoundsOf(records) : null
 					const shapes = outline(records, onPage.filter((s) => !drawings.includes(s)), m?.bounds)
 					return json({
 						...head,
 						pageBounds: m?.pageBounds ?? null,
 						...(boundsNote && { boundsNote }),
 						shapes,
-						...(drawings.length && { drawings: drawings.map((d) => ({ id: d.id, color: d.props?.color, bounds: m?.bounds[d.id] ?? estimated?.get(d.id) })).sort((a, b) => a.bounds.y - b.bounds.y || a.bounds.x - b.bounds.x) }),
+						...(drawings.length && { drawings: drawings.map((d) => ({ id: d.id, color: d.props?.color, bounds: m?.bounds[d.id] ?? estimated?.get(d.id) })).sort((a, b) => (a.bounds?.y ?? 0) - (b.bounds?.y ?? 0) || (a.bounds?.x ?? 0) - (b.bounds?.x ?? 0)) }),
 						comments: { supported: true, threads },
 					})
 				}
