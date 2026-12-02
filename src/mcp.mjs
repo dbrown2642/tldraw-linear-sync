@@ -267,7 +267,7 @@ export function createMcp({ office, bridge, publicOrigin, makeClient = (o) => ne
 			{
 				title: 'Create a board',
 				description: 'Create an empty board, owned by you. Returns its id and link.',
-				inputSchema: z.object({ name: z.string().min(1).max(100).describe('Board name. A Linear issue id in it (e.g. "OPS-123 ingestion flow") links the board to that issue.') }),
+				inputSchema: z.object({ name: z.string().min(1).max(100).describe('Board name. A Linear issue id in it (e.g. "ENG-123 ingestion flow") links the board to that issue.') }),
 				annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 			},
 			guard(async ({ name }) => {
