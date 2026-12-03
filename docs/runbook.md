@@ -39,7 +39,7 @@ Comments that cannot be delivered wait in the bridge's outbox and are retried, w
 ## Shipping a fix
 
 1. The fix lands in the repository with a test that reproduces the problem, and CI passes.
-2. Copy the committed code to the server (`git archive`, as in [deploy.md](deploy.md#4-install)), then run `sudo deploy/setup.sh` from it. Saved settings are reused.
+2. Copy the committed code to the server (`git archive`, as in [deploy.md](deploy.md#5-install)), then run `sudo deploy/setup.sh` from it. Saved settings are reused.
 3. Check that `/linear` shows Health "OK".
 
 To roll back, run `setup.sh` from the previous version.
@@ -51,6 +51,8 @@ The bridge depends on undocumented parts of tldraw office: its live-sync protoco
 1. Set `version`, `url` and `sha256` in `office-server.lock.json` to the new release. The URL has the form `…/releases/download/server-v<version>/office-server.js`, and the checksum is in the release's `office-server.js.sha256`.
 2. Push. CI runs every test against the new build.
 3. If CI passes, deploy (see [Shipping a fix](#shipping-a-fix)). If not, keep the old version until the bridge is fixed.
+
+From 1.26.0 on, tldraw office is read-only without a license key. `deploy/setup.sh` prints the key's status, and a warning when the server has none. Check the key's last day with `sudo -u tldraw node /opt/tldraw-linear-bridge/vendor/office-server.js license status /var/lib/tldraw-office`. The app shows a notice 30 days before it runs out.
 
 Upgrade the desktop app at around the same time. tldraw notes that the app can't open files that use features its version doesn't have.
 

@@ -17,6 +17,9 @@
 #                      https://claude.com/api/mcp/auth_callback; the person's own computer is always allowed)
 # ADMIN_EMAILS         comma-separated; server admins (own every board, manage the Linear connection).
 #                      Required on the first install.
+# LICENSE_KEY          tldraw office license key (optional; https://office.tldraw.com/license). Saved in
+#                      the office data folder, so later runs don't need it. Without a key the server is
+#                      read-only; anyone signed in can also add one in the app (server menu → License key…).
 #
 # Values are saved in /etc/tldraw-office.env; on later runs, omitted values keep their saved value.
 set -euo pipefail
@@ -39,6 +42,7 @@ LINEAR_WEBHOOK_SECRET=${LINEAR_WEBHOOK_SECRET:-$(saved LINEAR_WEBHOOK_SECRET)}
 MCP_REDIRECT_URIS=${MCP_REDIRECT_URIS:-$(saved MCP_REDIRECT_URIS)}
 BRIDGE_SECRET=$(saved BRIDGE_SECRET)
 ADMIN_EMAILS=${ADMIN_EMAILS:-}
+LICENSE_KEY=${LICENSE_KEY:-}
 for v in DOMAIN LINEAR_WORKSPACE LINEAR_CLIENT_ID LINEAR_CLIENT_SECRET; do
 	[ -n "${!v}" ] || { echo "Missing $v. See the comment at the top of this script." >&2; exit 1; }
 done
@@ -120,6 +124,15 @@ cp "$APP/src/bridge-hooks.mjs" "$APP/src/linear-signin.mjs" "$APP/src/linear-oau
 chown -R tldraw:tldraw "$OFFICE_DATA"
 chown -R tldraw-bridge:tldraw-bridge "$BRIDGE_DATA"
 
+echo "== tldraw office license"
+office_license() { runuser -u tldraw -- /usr/bin/node "$APP/vendor/office-server.js" license "$@"; }
+if [ -n "$LICENSE_KEY" ]; then
+	# Checks the key before saving it, and keeps a key that lasts longer.
+	office_license set "$OFFICE_DATA" "$LICENSE_KEY" || { echo "tldraw office didn't save the license key (reason above). Services were not restarted." >&2; exit 1; }
+else
+	office_license status "$OFFICE_DATA" || true
+fi
+
 echo "== HTTPS (Caddy)"
 # This replaces /etc/caddy/Caddyfile: the server is dedicated to tldraw office.
 cat > /etc/caddy/Caddyfile <<EOF
@@ -146,5 +159,10 @@ for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:3333/healthz >/dev/null 2>&1
 curl -fsS http://127.0.0.1:3333/healthz >/dev/null && echo "tldraw office: running" || { echo "tldraw office: NOT running. journalctl -u tldraw-office -n 50" >&2; exit 1; }
 systemctl is-active --quiet tldraw-linear-bridge && echo "bridge: running" || { echo "bridge: NOT running. journalctl -u tldraw-linear-bridge -n 50" >&2; exit 1; }
 if curl -fsS "https://$DOMAIN/healthz" >/dev/null 2>&1; then echo "https://$DOMAIN: reachable"; else echo "https://$DOMAIN: not reachable yet (DNS or certificate pending; Caddy retries automatically)"; fi
+if office_license status "$OFFICE_DATA" --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.exit(JSON.parse(s).readOnly?0:1))'; then
+	echo
+	echo "WARNING: tldraw office is read-only: no one can edit or create files, and comments from Linear can't reach boards."
+	echo "Run this script again with LICENSE_KEY=<key>, or add the key in the app (server menu → License key…)."
+fi
 echo
 echo "Done. Open https://$DOMAIN/linear"

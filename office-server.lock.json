@@ -1,6 +1,6 @@
 {
 	"//": "The tldraw office build the bridge is tested against. Upgrade with docs/runbook.md → Upgrading tldraw office.",
-	"version": "1.25.0",
-	"url": "https://github.com/tldraw/tldraw-office/releases/download/server-v1.25.0/office-server.js",
-	"sha256": "ccb3ac5e43a5de45b48e44eaa6d9ddbf9488e0486da6c63b406923263d0d5b5d"
+	"version": "1.26.0",
+	"url": "https://github.com/tldraw/tldraw-office/releases/download/server-v1.26.0/office-server.js",
+	"sha256": "090dbd36adb7b087e6967cef681214bab6112502c0c447a43210535316cee8a2"
 }

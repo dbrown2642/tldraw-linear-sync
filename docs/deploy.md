@@ -38,7 +38,11 @@ Scopes:
 
 Linear has no narrower scope for reactions. A `write` token can change anything the person can change in Linear. The bridge stores each person's Linear tokens in its database, in `/var/lib/tldraw-linear-bridge`. Only the bridge's system user can read that folder. tldraw office doesn't keep the tokens.
 
-## 4. Install
+## 4. tldraw license key
+
+A tldraw office server needs a license key. Without one it's read-only: people can open and export boards, but no one can edit them, and comments from Linear can't reach boards. [Request a free 90-day key](https://office.tldraw.com/license). For a longer one, contact sales@tldraw.com.
+
+## 5. Install
 
 Copy the committed code to the server, then run the setup script. Don't copy your working folder, which can contain local data and keys. From your clone of this repository:
 
@@ -51,34 +55,36 @@ mkdir -p tldraw-linear-sync && tar -xzf tldraw-linear-sync.tar.gz -C tldraw-line
 # The leading space keeps the command, with its secrets, out of the shell history.
  sudo DOMAIN=office.example.com LINEAR_WORKSPACE=example \
      LINEAR_CLIENT_ID=… LINEAR_CLIENT_SECRET=… LINEAR_WEBHOOK_SECRET=… \
-     ADMIN_EMAILS=you@example.com deploy/setup.sh
+     ADMIN_EMAILS=you@example.com LICENSE_KEY=… deploy/setup.sh
 ```
 
 `LINEAR_WORKSPACE` is the part after `linear.app/` in your workspace's URL. Only members of that workspace can sign in. Linear guest accounts can't.
 
 `ADMIN_EMAILS` is required. These people become tldraw office admins. They own every board, and only they can change the Linear connection.
 
+`LICENSE_KEY` is saved in tldraw office's data folder, so later runs don't need it. To replace the key, run the script again with the new one, or add it in the app: on the server's home screen, open the ⋮ menu next to the workspace name and choose **License key…**. tldraw office refuses a key that has expired or ends sooner than the current one.
+
 The script installs Node.js 22 and Caddy, the pinned tldraw office build, the bridge, systemd services, and a nightly backup. It ends by checking that each part is running. Run it again to upgrade. It keeps data and settings.
 
-## 5. Connect Linear
+## 6. Connect Linear
 
 1. Open `https://office.example.com/linear`, and sign in with Linear.
 2. Click **Connect Linear**, and approve the app.
 
 Health shows "OK" within a minute.
 
-## 6. Alerts
+## 7. Alerts
 
 1. Create an HTTP monitor (UptimeRobot, Better Stack, or similar) for `https://office.example.com/linear/health`, every 5 minutes. It returns 200 when healthy and 503 otherwise.
 2. Send alerts by email to the people responsible for the server.
 
-## 7. People
+## 8. People
 
 People open `https://office.example.com` in a browser. In the desktop app, they choose **Join server** and enter the same address. They sign in with Linear.
 
 In tldraw office, people appear under their Linear username, as on their Linear comments. Signing in sets the browser's display name to it.
 
-## 8. Agents (MCP)
+## 9. Agents (MCP)
 
 Nothing to set up. `https://office.example.com/mcp` works once the server is installed. `/linear` shows each person the command to connect Claude Code.
 

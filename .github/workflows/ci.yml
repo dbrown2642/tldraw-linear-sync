@@ -24,7 +24,9 @@ jobs:
           curl -fsSL -o /tmp/linear-schema.graphql https://raw.githubusercontent.com/linear/linear/master/packages/sdk/src/schema.graphql
           LINEAR_SCHEMA=/tmp/linear-schema.graphql node --no-warnings --test --test-name-pattern='Linear queries' test/unit.test.mjs
       - name: End-to-end against the pinned tldraw office and a fake Linear
+        env: { OFFICE_SERVER_LICENSE_KEY: '${{ secrets.OFFICE_SERVER_LICENSE_KEY }}' }
         run: |
+          [ -n "$OFFICE_SERVER_LICENSE_KEY" ] || { echo "::error::Set the repository secret OFFICE_SERVER_LICENSE_KEY: tldraw office is read-only without a license key."; exit 1; }
           dev/fetch-office.sh
           npx playwright install --with-deps chromium
           # As on the server (deploy/tldraw-linear-bridge.service): Ubuntu 24.04 doesn't let Chromium's sandbox start.
@@ -51,7 +53,9 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: '22.18.0', cache: npm }
       - run: npm ci
-      - run: |
+      - env: { OFFICE_SERVER_LICENSE_KEY: '${{ secrets.OFFICE_SERVER_LICENSE_KEY }}' }
+        run: |
+          [ -n "$OFFICE_SERVER_LICENSE_KEY" ] || { echo "::error::Set the repository secret OFFICE_SERVER_LICENSE_KEY: tldraw office is read-only without a license key."; exit 1; }
           dev/fetch-office.sh
           npx playwright install --with-deps chromium
           MOCK_OAUTH=1 dev/up.sh > up.log 2>&1 &
@@ -72,9 +76,12 @@ jobs:
       - name: ShellCheck
         run: shellcheck -S warning deploy/setup.sh deploy/backup.sh dev/fetch-office.sh dev/up.sh dev/serve.sh
       - name: Install
-        run: sudo DOMAIN=localhost LINEAR_WORKSPACE=ci LINEAR_CLIENT_ID=ci LINEAR_CLIENT_SECRET=ci LINEAR_WEBHOOK_SECRET=ci ADMIN_EMAILS=admin@example.test deploy/setup.sh
+        env: { LICENSE_KEY: '${{ secrets.OFFICE_SERVER_LICENSE_KEY }}' }
+        run: sudo DOMAIN=localhost LINEAR_WORKSPACE=ci LINEAR_CLIENT_ID=ci LINEAR_CLIENT_SECRET=ci LINEAR_WEBHOOK_SECRET=ci ADMIN_EMAILS=admin@example.test LICENSE_KEY="$LICENSE_KEY" deploy/setup.sh
       - name: Re-run (upgrade path)
-        run: sudo deploy/setup.sh
+        run: |
+          sudo deploy/setup.sh | tee setup.log
+          ! grep -q 'WARNING: tldraw office is read-only' setup.log   # the key from the first run is kept
       - name: Services, HTTPS proxy, sign-in redirect, health endpoint
         run: |
           systemctl is-active tldraw-office tldraw-linear-bridge caddy
